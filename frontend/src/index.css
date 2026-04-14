@@ -1,0 +1,94 @@
+@import url("https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Space+Grotesk:wght@400;500;600;700&display=swap");
+
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  :root {
+    color-scheme: dark;
+  }
+
+  html {
+    min-height: 100%;
+    background: #020711;
+  }
+
+  body {
+    min-height: 100vh;
+    margin: 0;
+    color: #eaf2ff;
+    font-family: theme(fontFamily.display);
+    background: #020711;
+  }
+
+  a {
+    color: inherit;
+    text-decoration: none;
+  }
+
+  #root {
+    min-height: 100vh;
+  }
+}
+
+@layer components {
+  .app-shell {
+    position: relative;
+    min-height: 100vh;
+    overflow: hidden;
+  }
+
+  .glass-panel {
+    @apply rounded-[28px] border border-line bg-panel/95 shadow-glow backdrop-blur-2xl;
+  }
+
+  .headline {
+    @apply text-4xl font-semibold tracking-tight text-text lg:text-5xl;
+  }
+
+  .eyebrow {
+    @apply font-mono text-[0.7rem] uppercase tracking-[0.28em] text-accent;
+  }
+
+  .ui-input,
+  .ui-textarea {
+    @apply w-full rounded-2xl border border-white/10 bg-slate-950/70 px-4 py-3 text-sm text-text outline-none transition placeholder:text-slate-500 focus:border-accent/60 focus:ring-4 focus:ring-accent/10;
+  }
+
+  .ui-textarea {
+    @apply resize-none;
+  }
+
+  .ui-button {
+    @apply inline-flex items-center justify-center rounded-full bg-gradient-to-r from-accent to-accent-soft px-5 py-3 text-sm font-semibold text-slate-950 shadow-[0_12px_40px_rgba(102,214,255,0.28)] transition hover:-translate-y-0.5 disabled:cursor-not-allowed disabled:opacity-70;
+  }
+
+  .ui-button-secondary {
+    @apply border border-line bg-white/5 text-text shadow-none hover:border-accent/40 hover:bg-white/[0.08];
+  }
+
+  .chip {
+    @apply rounded-full border border-line bg-white/5 px-3 py-2 text-[0.72rem] tracking-[0.16em];
+  }
+
+  .chip-inline {
+    @apply px-3 py-1.5 text-xs tracking-normal;
+  }
+
+  .detail-card {
+    @apply rounded-2xl border border-line bg-white/[0.03] px-4 py-4;
+  }
+
+  .detail-card dt {
+    @apply font-mono text-[0.7rem] uppercase tracking-[0.22em] text-accent-soft/80;
+  }
+
+  .detail-card dd {
+    @apply mt-2 text-sm leading-6 text-text;
+  }
+
+  .status-pill {
+    @apply inline-flex items-center rounded-full border border-emerald-400/25 bg-emerald-400/10 px-4 py-2 font-mono text-xs uppercase tracking-[0.18em] text-emerald-200;
+  }
+}
