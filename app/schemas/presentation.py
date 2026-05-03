@@ -5,6 +5,8 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 class CreatePresentationRequest(BaseModel):
     user_prompt: str = Field(min_length=3, max_length=4000)
+    template_filename: str | None = Field(default=None, max_length=255)
+    template_content_base64: str | None = Field(default=None, max_length=8_000_000)
 
     @field_validator("user_prompt")
     @classmethod
@@ -20,6 +22,8 @@ class PresentationSlideRead(BaseModel):
     bullets: list[str] = Field(default_factory=list)
     citations: list[str] = Field(default_factory=list)
     notes: str | None = None
+    layout: str = Field(default="insight")
+    lead_metric: str | None = None
 
     @field_validator("title")
     @classmethod
@@ -44,6 +48,21 @@ class PresentationSlideRead(BaseModel):
     @field_validator("notes")
     @classmethod
     def strip_notes(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        return cleaned or None
+
+    @field_validator("layout")
+    @classmethod
+    def normalize_layout(cls, value: str) -> str:
+        cleaned = value.strip().lower().replace("_", "-")
+        allowed = {"cover", "insight", "metric", "matrix", "timeline", "sources"}
+        return cleaned if cleaned in allowed else "insight"
+
+    @field_validator("lead_metric")
+    @classmethod
+    def strip_lead_metric(cls, value: str | None) -> str | None:
         if value is None:
             return None
         cleaned = value.strip()

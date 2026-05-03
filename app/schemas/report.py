@@ -35,3 +35,8 @@ class ReportRead(BaseModel):
     source_count: int = 0
     created_at: datetime | None = None
     updated_at: datetime | None = None
+
+
+class DocumentExportRequest(BaseModel):
+    template_filename: str | None = Field(default=None, max_length=255)
+    template_content_base64: str | None = Field(default=None, max_length=8_000_000)

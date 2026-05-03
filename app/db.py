@@ -3,7 +3,7 @@ from contextlib import contextmanager
 from functools import lru_cache
 from pathlib import Path
 
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import DeclarativeBase, Session
 
@@ -34,10 +34,27 @@ def init_db(settings: Settings) -> None:
     ensure_storage_dirs(settings)
 
     # Import models here so metadata is complete before create_all runs.
-    from app.models import job, report, source  # noqa: F401
+    from app.models import auth_session, job, report, source, user  # noqa: F401
 
     engine = get_engine(settings.resolved_database_url)
     Base.metadata.create_all(bind=engine)
+    _ensure_legacy_schema(engine)
+
+
+def _ensure_legacy_schema(engine: Engine) -> None:
+    """Apply tiny compatibility migrations for existing local SQLite databases."""
+
+    inspector = inspect(engine)
+    if "jobs" not in inspector.get_table_names():
+        return
+
+    job_columns = {column["name"] for column in inspector.get_columns("jobs")}
+    if "user_id" in job_columns:
+        return
+
+    with engine.begin() as connection:
+        connection.execute(text("ALTER TABLE jobs ADD COLUMN user_id VARCHAR(36)"))
+        connection.execute(text("CREATE INDEX IF NOT EXISTS ix_jobs_user_id ON jobs (user_id)"))
 
 
 def get_session_from_settings(settings: Settings) -> Generator[Session, None, None]:

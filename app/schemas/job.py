@@ -2,6 +2,8 @@ from datetime import datetime
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from app.services.language_service import DEFAULT_OUTPUT_LANGUAGE, OutputLanguage
+
 
 class SourcePreviewRead(BaseModel):
     id: str
@@ -29,7 +31,9 @@ class CreateJobRequest(BaseModel):
     topic: str = Field(min_length=3, max_length=255)
     goal: str = Field(min_length=10, max_length=2000)
     focus_points: list[str] = Field(min_length=1, max_length=12)
+    output_language: OutputLanguage = DEFAULT_OUTPUT_LANGUAGE
     template_filename: str | None = Field(default=None, max_length=255)
+    template_content_base64: str | None = Field(default=None, max_length=8_000_000, exclude=True)
 
     @field_validator("topic", "goal")
     @classmethod
@@ -64,6 +68,9 @@ class CreateJobResponse(BaseModel):
     status: str
     current_stage: str
     progress_percent: int
+    output_language: OutputLanguage = DEFAULT_OUTPUT_LANGUAGE
+    template_type: str | None = None
+    template_filename: str | None = None
     api_url: str
     status_url: str
     frontend_path: str
@@ -79,6 +86,7 @@ class JobRead(BaseModel):
     status: str
     current_stage: str
     progress_percent: int
+    output_language: OutputLanguage = DEFAULT_OUTPUT_LANGUAGE
     error_message: str | None = None
     active_role: str | None = None
     active_role_label: str | None = None
@@ -114,6 +122,7 @@ class JobHistoryRead(BaseModel):
     status: str
     current_stage: str
     progress_percent: int
+    output_language: OutputLanguage = DEFAULT_OUTPUT_LANGUAGE
     error_message: str | None = None
     report_title: str | None = None
     report_status: str | None = None

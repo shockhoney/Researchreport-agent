@@ -89,4 +89,19 @@ def app(settings: Settings, create_app_factory):
 @pytest.fixture()
 def client(app):
     with TestClient(app) as test_client:
+        response = test_client.post(
+            "/api/auth/register",
+            json={
+                "email": "test@example.com",
+                "password": "test-password",
+                "display_name": "Test User",
+            },
+        )
+        assert response.status_code in {201, 409}
+        if response.status_code == 409:
+            login_response = test_client.post(
+                "/api/auth/login",
+                json={"email": "test@example.com", "password": "test-password"},
+            )
+            assert login_response.status_code == 200
         yield test_client

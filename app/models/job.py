@@ -2,7 +2,7 @@ from datetime import datetime
 from enum import Enum
 from uuid import uuid4
 
-from sqlalchemy import DateTime, Integer, JSON, String, func
+from sqlalchemy import DateTime, ForeignKey, Integer, JSON, String, func
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db import Base
@@ -27,6 +27,12 @@ class Job(Base):
     topic: Mapped[str] = mapped_column(String(255), nullable=False)
     goal: Mapped[str] = mapped_column(String(2000), nullable=False)
     focus_points: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
+    user_id: Mapped[str | None] = mapped_column(
+        String(36),
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
     status: Mapped[str] = mapped_column(
         String(32),
         nullable=False,
@@ -66,3 +72,4 @@ class Job(Base):
         cascade="all, delete-orphan",
         order_by="Report.created_at.desc()",
     )
+    user = relationship("User", back_populates="jobs")

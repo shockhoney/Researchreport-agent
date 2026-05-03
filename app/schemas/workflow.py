@@ -3,6 +3,7 @@ from typing import Literal
 from pydantic import BaseModel, Field
 
 from app.schemas.job import ReportSummaryRead, SourcePreviewRead
+from app.services.language_service import DEFAULT_OUTPUT_LANGUAGE, OutputLanguage
 
 
 class WorkflowStepRead(BaseModel):
@@ -17,6 +18,7 @@ class JobStatusResponse(BaseModel):
     job_id: str
     status: str
     current_stage: str
+    output_language: OutputLanguage = DEFAULT_OUTPUT_LANGUAGE
     current_stage_label: str
     current_stage_description: str
     current_stage_order: int

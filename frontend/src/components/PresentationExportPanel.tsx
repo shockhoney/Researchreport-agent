@@ -1,10 +1,15 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { generateJobPresentation } from "../lib/api";
+import { UI_COPY } from "../lib/i18n";
+import type { OutputLanguage } from "../lib/types";
 
 interface Props {
+  language: OutputLanguage;
   jobId: string | null;
   reportTitle?: string | null;
 }
+
+const MAX_PPT_TEMPLATE_BYTES = 5 * 1024 * 1024;
 
 function downloadBlob(blob: Blob, filename: string): void {
   const url = URL.createObjectURL(blob);
@@ -27,23 +32,50 @@ function buildDefaultFilename(reportTitle?: string | null): string {
   return `${base || "research-deck"}.pptx`;
 }
 
-export function PresentationExportPanel({ jobId, reportTitle }: Props) {
-  const [prompt, setPrompt] = useState(
-    "Create a concise, board-ready PowerPoint deck. Use the report findings, keep the tone clear and business-focused, and include a final slide with sources and next steps."
-  );
+export function PresentationExportPanel({ language, jobId, reportTitle }: Props) {
+  const copy = UI_COPY[language].presentation;
+  const [prompt, setPrompt] = useState<string>(copy.defaultPrompt);
+  const [promptTouched, setPromptTouched] = useState(false);
   const [isGenerating, setIsGenerating] = useState(false);
+  const [templateFile, setTemplateFile] = useState<File | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
 
+  useEffect(() => {
+    if (!promptTouched) {
+      setPrompt(copy.defaultPrompt);
+    }
+  }, [copy.defaultPrompt, promptTouched]);
+
+  function handleTemplateChange(file: File | null) {
+    setError(null);
+    if (!file) {
+      setTemplateFile(null);
+      return;
+    }
+
+    if (!file.name.toLowerCase().endsWith(".pptx")) {
+      setError(copy.templateInvalid);
+      return;
+    }
+
+    if (file.size > MAX_PPT_TEMPLATE_BYTES) {
+      setError(copy.templateTooLarge);
+      return;
+    }
+
+    setTemplateFile(file);
+  }
+
   async function handleGenerate() {
     if (!jobId) {
-      setError("No job is available for PPT export.");
+      setError(copy.noJob);
       return;
     }
 
     const trimmedPrompt = prompt.trim();
     if (!trimmedPrompt) {
-      setError("Please enter a prompt for the PPT deck.");
+      setError(copy.noPrompt);
       return;
     }
 
@@ -52,7 +84,7 @@ export function PresentationExportPanel({ jobId, reportTitle }: Props) {
     setMessage(null);
 
     try {
-      const result = await generateJobPresentation(jobId, { user_prompt: trimmedPrompt });
+      const result = await generateJobPresentation(jobId, { user_prompt: trimmedPrompt }, templateFile);
       const filename = result.filename ?? buildDefaultFilename(reportTitle);
 
       if (result.downloadUrl) {
@@ -63,61 +95,78 @@ export function PresentationExportPanel({ jobId, reportTitle }: Props) {
         document.body.appendChild(anchor);
         anchor.click();
         anchor.remove();
-        setMessage(result.message ?? `PPTX download started as ${filename}.`);
+        setMessage(result.message ?? copy.downloaded(filename));
         return;
       }
 
       if (result.blob) {
         downloadBlob(result.blob, filename);
-        setMessage(result.message ?? `PPTX download started as ${filename}.`);
+        setMessage(result.message ?? copy.downloaded(filename));
         return;
       }
 
-      setMessage(result.message ?? "PPT generation finished, but no downloadable file was returned yet.");
+      setMessage(result.message ?? copy.noFile);
     } catch (nextError) {
-      setError(nextError instanceof Error ? nextError.message : "Unable to generate the PPT deck.");
+      setError(nextError instanceof Error ? nextError.message : copy.failed);
     } finally {
       setIsGenerating(false);
     }
   }
 
   return (
-    <div className="rounded-2xl border border-line bg-white/[0.03] p-5">
-      <div className="flex flex-col gap-3 lg:flex-row lg:items-start lg:justify-between">
-        <div className="max-w-2xl">
-          <p className="text-sm font-semibold text-accent-soft">PPT export</p>
-          <p className="mt-2 text-sm leading-6 text-muted">
-            Add a short prompt, let the backend turn the report into slides, and download the generated
-            <code className="mx-1 rounded bg-white/5 px-1.5 py-0.5 text-xs text-text">.pptx</code> file.
-          </p>
+    <section className="export-panel">
+      <div className="section-heading compact-heading">
+        <div>
+          <p className="panel-kicker">{copy.kicker}</p>
+          <h2>{copy.title}</h2>
         </div>
-        <div className="chip chip-inline self-start">Prompted export</div>
+        <span className="origin-badge">{copy.badge}</span>
       </div>
 
-      <div className="mt-4 space-y-3">
-        <label className="block">
-          <span className="sr-only">PPT export prompt</span>
-          <textarea
-            className="ui-textarea min-h-[132px]"
-            value={prompt}
-            onChange={(event) => setPrompt(event.target.value)}
-            placeholder="Describe the audience, tone, slide count, and any emphasis you want in the deck."
-          />
-        </label>
+      <label className="field-block export-field">
+        <span>{copy.field}</span>
+        <textarea
+          value={prompt}
+          onChange={(event) => {
+            setPromptTouched(true);
+            setPrompt(event.target.value);
+          }}
+          placeholder={copy.placeholder}
+        />
+      </label>
 
-        <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
-          <p className="text-xs leading-6 text-muted">
-            Example: "Make this into an 8-slide investor update with a stronger emphasis on market opportunity and
-            cite the most important sources on the final slide."
-          </p>
-          <button className="ui-button ui-button-secondary" type="button" onClick={handleGenerate} disabled={isGenerating}>
-            {isGenerating ? "Generating PPTX..." : "Generate PPTX"}
-          </button>
+      <div className="template-upload-block export-template-block">
+        <div>
+          <span>{copy.template}</span>
+          <p>{copy.templateHint}</p>
         </div>
-
-        {error ? <p className="text-sm leading-6 text-rose-200">{error}</p> : null}
-        {message ? <p className="text-sm leading-6 text-emerald-200">{message}</p> : null}
+        <div className="template-upload-actions">
+          <label className="secondary-command template-file-trigger">
+            {copy.templateChoose}
+            <input
+              type="file"
+              accept=".pptx,application/vnd.openxmlformats-officedocument.presentationml.presentation"
+              onChange={(event) => handleTemplateChange(event.target.files?.[0] ?? null)}
+            />
+          </label>
+          {templateFile ? (
+            <button className="secondary-command danger-command" type="button" onClick={() => handleTemplateChange(null)}>
+              {copy.templateRemove}
+            </button>
+          ) : null}
+        </div>
+        <strong>{templateFile ? templateFile.name : copy.templateEmpty}</strong>
       </div>
-    </div>
+
+      <div className="export-actions">
+        <p>{copy.hint}</p>
+        <button className="secondary-command" type="button" onClick={handleGenerate} disabled={isGenerating}>
+          {isGenerating ? copy.generating : copy.generate}
+        </button>
+      </div>
+
+      {error ? <div className="form-alert">{error}</div> : null}
+      {message ? <div className="success-alert">{message}</div> : null}
+    </section>
   );
 }

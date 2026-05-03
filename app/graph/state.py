@@ -59,6 +59,7 @@ class ResearchGraphState(TypedDict, total=False):
     topic: str
     goal: str
     focus_points: list[str]
+    output_language: str
     normalized_topic: str
     normalized_goal: str
     normalized_focus_points: list[str]

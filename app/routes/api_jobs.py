@@ -6,14 +6,19 @@ from fastapi.responses import FileResponse, Response, StreamingResponse
 from sqlalchemy.orm import Session
 
 from app.db import get_session_from_settings, session_scope
+from app.models.user import User
+from app.models.report import Report
 from app.schemas.job import CreateJobRequest, CreateJobResponse, JobDetailResponse, JobHistoryRead
 from app.schemas.presentation import CreatePresentationRequest, PresentationExportRead
-from app.schemas.report import ReportRead
+from app.schemas.report import DocumentExportRequest, ReportRead
 from app.schemas.trace import AgentTraceEntryRead
 from app.schemas.workflow import JobStatusResponse
+from app.services.document_export_service import DocumentExportService
 from app.services.job_service import JobService
 from app.services.presentation_service import PresentationService
 from app.services.status_cache_service import StatusCacheService
+from app.services.auth_service import get_current_user
+from app.services.template_service import TemplateService, TemplateUploadError
 from app.services.workflow_service import WorkflowService
 
 
@@ -29,9 +34,10 @@ def build_job_status_response(
     job_id: str,
     request: Request,
     session: Session,
+    user_id: str | None = None,
 ) -> JobStatusResponse:
     job_service = JobService(session=session, settings=request.app.state.settings)
-    job = job_service.get_job(job_id)
+    job = job_service.get_job(job_id, user_id=user_id)
     if job is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Job not found.")
 
@@ -52,9 +58,13 @@ def create_job(
     payload: CreateJobRequest,
     request: Request,
     session: Session = Depends(get_session),
+    current_user: User = Depends(get_current_user),
 ) -> CreateJobResponse:
     service = JobService(session=session, settings=request.app.state.settings)
-    job = service.create_job(payload)
+    try:
+        job = service.create_job(payload, user_id=current_user.id)
+    except TemplateUploadError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     api_url = request.url_for("get_job", job_id=job.id)
     status_url = request.url_for("get_job_status", job_id=job.id)
     return CreateJobResponse(
@@ -62,6 +72,9 @@ def create_job(
         status=job.status,
         current_stage=job.current_stage,
         progress_percent=job.progress_percent,
+        output_language=payload.output_language,
+        template_type=job.template_type,
+        template_filename=job.template_filename,
         api_url=str(api_url),
         status_url=str(status_url),
         frontend_path=f"/jobs/{job.id}",
@@ -77,9 +90,10 @@ def list_jobs(
     request: Request,
     limit: int = Query(default=20, ge=1, le=100),
     session: Session = Depends(get_session),
+    current_user: User = Depends(get_current_user),
 ) -> list[JobHistoryRead]:
     job_service = JobService(session=session, settings=request.app.state.settings)
-    return job_service.list_recent_jobs(limit=limit)
+    return job_service.list_recent_jobs(limit=limit, user_id=current_user.id)
 
 
 @router.delete(
@@ -91,9 +105,10 @@ def delete_job(
     job_id: str,
     request: Request,
     session: Session = Depends(get_session),
+    current_user: User = Depends(get_current_user),
 ) -> Response:
     job_service = JobService(session=session, settings=request.app.state.settings)
-    deleted = job_service.delete_job(job_id)
+    deleted = job_service.delete_job(job_id, user_id=current_user.id)
     if deleted is None:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -102,6 +117,30 @@ def delete_job(
     if not deleted:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Job not found.")
     return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.post(
+    "/jobs/{job_id}/resume",
+    response_model=JobStatusResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+    name="resume_job",
+)
+def resume_job(
+    job_id: str,
+    request: Request,
+    session: Session = Depends(get_session),
+    current_user: User = Depends(get_current_user),
+) -> JobStatusResponse:
+    job_service = JobService(session=session, settings=request.app.state.settings)
+    job, reason = job_service.resume_job(job_id, user_id=current_user.id)
+    if reason == "not_found" or job is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Job not found.")
+    if reason == "completed":
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Completed jobs cannot be resumed.")
+    if reason == "running":
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="This job is still running.")
+
+    return build_job_status_response(job_id=job.id, request=request, session=session, user_id=current_user.id)
 
 
 @router.get(
@@ -113,9 +152,10 @@ def get_job(
     job_id: str,
     request: Request,
     session: Session = Depends(get_session),
+    current_user: User = Depends(get_current_user),
 ) -> JobDetailResponse:
     job_service = JobService(session=session, settings=request.app.state.settings)
-    job = job_service.get_job(job_id)
+    job = job_service.get_job(job_id, user_id=current_user.id)
     if job is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Job not found.")
 
@@ -136,8 +176,9 @@ def get_job_status(
     job_id: str,
     request: Request,
     session: Session = Depends(get_session),
+    current_user: User = Depends(get_current_user),
 ) -> JobStatusResponse:
-    return build_job_status_response(job_id=job_id, request=request, session=session)
+    return build_job_status_response(job_id=job_id, request=request, session=session, user_id=current_user.id)
 
 
 @router.get(
@@ -147,10 +188,11 @@ def get_job_status(
 async def stream_job_events(
     job_id: str,
     request: Request,
+    current_user: User = Depends(get_current_user),
 ) -> StreamingResponse:
     settings = request.app.state.settings
     with session_scope(settings) as session:
-        build_job_status_response(job_id=job_id, request=request, session=session)
+        build_job_status_response(job_id=job_id, request=request, session=session, user_id=current_user.id)
 
     async def event_stream():
         last_payload: str | None = None
@@ -189,6 +231,7 @@ async def stream_job_events(
                     job_id=job_id,
                     request=request,
                     session=stream_session,
+                    user_id=current_user.id,
                 )
                 payload = json.dumps(response.model_dump(mode="json"), ensure_ascii=False)
 
@@ -223,9 +266,10 @@ def get_job_trace(
     job_id: str,
     request: Request,
     session: Session = Depends(get_session),
+    current_user: User = Depends(get_current_user),
 ) -> list[AgentTraceEntryRead]:
     job_service = JobService(session=session, settings=request.app.state.settings)
-    job = job_service.get_job(job_id)
+    job = job_service.get_job(job_id, user_id=current_user.id)
     if job is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Job not found.")
     return job_service.build_trace_response(job)
@@ -240,9 +284,10 @@ def get_job_report(
     job_id: str,
     request: Request,
     session: Session = Depends(get_session),
+    current_user: User = Depends(get_current_user),
 ) -> ReportRead:
     job_service = JobService(session=session, settings=request.app.state.settings)
-    job = job_service.get_job(job_id)
+    job = job_service.get_job(job_id, user_id=current_user.id)
     if job is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Job not found.")
 
@@ -261,9 +306,10 @@ def download_job_report_markdown(
     job_id: str,
     request: Request,
     session: Session = Depends(get_session),
+    current_user: User = Depends(get_current_user),
 ) -> Response:
     job_service = JobService(session=session, settings=request.app.state.settings)
-    job = job_service.get_job(job_id)
+    job = job_service.get_job(job_id, user_id=current_user.id)
     if job is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Job not found.")
 
@@ -273,8 +319,119 @@ def download_job_report_markdown(
 
     filename = job_service.build_report_markdown_filename(job)
     return Response(
-        content=report.content_md,
+        content=job_service.build_markdown_report_content(report),
         media_type="text/markdown; charset=utf-8",
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+        },
+    )
+
+
+@router.get(
+    "/jobs/{job_id}/report.docx",
+    name="download_job_report_docx",
+)
+def download_job_report_docx(
+    job_id: str,
+    request: Request,
+    session: Session = Depends(get_session),
+    current_user: User = Depends(get_current_user),
+) -> Response:
+    job_service = JobService(session=session, settings=request.app.state.settings)
+    job = job_service.get_job(job_id, user_id=current_user.id)
+    if job is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Job not found.")
+
+    report = job_service.get_latest_report(job_id)
+    if report is None or not report.content_md:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Report not found.")
+
+    workflow_service = WorkflowService(session=session, settings=request.app.state.settings)
+    document_service = DocumentExportService()
+    filename = document_service.build_docx_export_filename(job)
+    content = document_service.build_docx_bytes(
+        job=job,
+        report=report,
+        output_language=workflow_service.get_output_language(job),
+    )
+    return Response(
+        content=content,
+        media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+        },
+    )
+
+
+@router.post(
+    "/jobs/{job_id}/report.docx",
+    name="download_job_report_docx_with_template",
+)
+def download_job_report_docx_with_template(
+    job_id: str,
+    payload: DocumentExportRequest,
+    request: Request,
+    session: Session = Depends(get_session),
+    current_user: User = Depends(get_current_user),
+) -> Response:
+    job_service = JobService(session=session, settings=request.app.state.settings)
+    job = job_service.get_job(job_id, user_id=current_user.id)
+    if job is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Job not found.")
+
+    report = job_service.get_latest_report(job_id)
+    if report is None or not report.content_md:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Report not found.")
+
+    template_service = TemplateService(request.app.state.settings)
+    try:
+        decoded_template = template_service.decode_template(
+            filename=payload.template_filename,
+            content_base64=payload.template_content_base64,
+            allowed_extensions=(".docx", ".md", ".txt"),
+        )
+    except TemplateUploadError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    workflow_service = WorkflowService(session=session, settings=request.app.state.settings)
+    document_service = DocumentExportService()
+    export_report = report
+    template_requirements = template_service.extract_template_requirements(
+        filename=decoded_template.filename,
+        template_type=decoded_template.template_type,
+        content=decoded_template.content,
+    )
+    if template_requirements:
+        adapted_markdown = workflow_service.report_service.build_template_adapted_markdown(
+            job=job,
+            report=report,
+            template_requirements=template_requirements,
+            provider_config=workflow_service.provider_config,
+            output_language=workflow_service.get_output_language(job),
+        )
+        if adapted_markdown and adapted_markdown.strip() and adapted_markdown != report.content_md:
+            export_report = Report(
+                job_id=report.job_id,
+                title=report.title,
+                outline=list(report.outline or []),
+                citation_map=list(report.citation_map or []),
+                content_md=adapted_markdown,
+                source_count=report.source_count,
+                status=report.status,
+            )
+
+    filename = document_service.build_docx_export_filename(job)
+    content = document_service.build_docx_bytes(
+        job=job,
+        report=export_report,
+        output_language=workflow_service.get_output_language(job),
+        template_filename=decoded_template.filename,
+        template_type=decoded_template.template_type,
+        template_content=decoded_template.content,
+    )
+    return Response(
+        content=content,
+        media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
         headers={
             "Content-Disposition": f'attachment; filename="{filename}"',
         },
@@ -292,9 +449,10 @@ def generate_job_presentation(
     payload: CreatePresentationRequest,
     request: Request,
     session: Session = Depends(get_session),
+    current_user: User = Depends(get_current_user),
 ) -> PresentationExportRead:
     job_service = JobService(session=session, settings=request.app.state.settings)
-    job = job_service.get_job(job_id)
+    job = job_service.get_job(job_id, user_id=current_user.id)
     if job is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Job not found.")
 
@@ -302,8 +460,28 @@ def generate_job_presentation(
     if report is None or not report.content_md:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Report not found.")
 
+    template_content: bytes | None = None
+    if payload.template_filename or payload.template_content_base64:
+        try:
+            decoded_template = TemplateService(request.app.state.settings).decode_template(
+                filename=payload.template_filename,
+                content_base64=payload.template_content_base64,
+                allowed_extensions=(".pptx",),
+            )
+        except TemplateUploadError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        template_content = decoded_template.content
+
     presentation_service = PresentationService(session=session, settings=request.app.state.settings)
-    result = presentation_service.generate_presentation(job=job, report=report, user_prompt=payload.user_prompt)
+    try:
+        result = presentation_service.generate_presentation(
+            job=job,
+            report=report,
+            user_prompt=payload.user_prompt,
+            template_content=template_content,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     return PresentationExportRead(
         job_id=job.id,
         report_id=report.id,
@@ -324,9 +502,10 @@ def download_job_presentation(
     job_id: str,
     request: Request,
     session: Session = Depends(get_session),
+    current_user: User = Depends(get_current_user),
 ) -> FileResponse:
     job_service = JobService(session=session, settings=request.app.state.settings)
-    job = job_service.get_job(job_id)
+    job = job_service.get_job(job_id, user_id=current_user.id)
     if job is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Job not found.")
 

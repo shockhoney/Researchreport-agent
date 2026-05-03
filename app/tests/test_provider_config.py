@@ -24,6 +24,9 @@ def test_custom_openai_compatible_base_url_is_preserved():
         llm_base_url="https://example.com/v1",
         llm_api_key="test-key",
         llm_model_name="custom-model",
+        llm_request_timeout_seconds=300,
+        llm_request_max_retries=2,
+        llm_request_retry_backoff_seconds=0,
     )
 
     config = build_provider_config(settings)
@@ -31,3 +34,6 @@ def test_custom_openai_compatible_base_url_is_preserved():
     assert config.provider == "openai_compatible"
     assert config.base_url == "https://example.com/v1"
     assert config.model_name == "custom-model"
+    assert config.request_timeout_seconds == 300
+    assert config.request_max_retries == 2
+    assert config.request_retry_backoff_seconds == 0

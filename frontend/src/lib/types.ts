@@ -1,7 +1,31 @@
+export type OutputLanguage = "zh" | "en";
+
+export interface AuthUser {
+  id: string;
+  email: string;
+  display_name?: string | null;
+  created_at?: string | null;
+}
+
+export interface LoginRequest {
+  email: string;
+  password: string;
+}
+
+export interface RegisterRequest extends LoginRequest {
+  display_name?: string | null;
+}
+
+export interface AuthSessionResponse {
+  user: AuthUser;
+  expires_at: string;
+}
+
 export interface CreateJobRequest {
   topic: string;
   goal: string;
   focus_points: string[];
+  output_language: OutputLanguage;
 }
 
 export interface CreateJobResponse {
@@ -9,6 +33,9 @@ export interface CreateJobResponse {
   status: string;
   current_stage: string;
   progress_percent: number;
+  output_language: OutputLanguage;
+  template_type?: string | null;
+  template_filename?: string | null;
   api_url: string;
   status_url: string;
   frontend_path: string;
@@ -62,6 +89,8 @@ export type ReportSnapshot = ReportSummaryRead | JobReportResponse;
 
 export interface JobPresentationRequest {
   user_prompt: string;
+  template_filename?: string | null;
+  template_content_base64?: string | null;
 }
 
 export interface JobPresentationResponse {
@@ -83,6 +112,7 @@ export interface JobListItemResponse {
   current_stage?: string;
   current_stage_label?: string;
   progress_percent?: number;
+  output_language?: OutputLanguage;
   error_message?: string | null;
   source_count?: number;
   fetched_source_count?: number;
@@ -107,6 +137,7 @@ export interface JobDetailResponse {
   status: string;
   current_stage: string;
   progress_percent: number;
+  output_language?: OutputLanguage;
   error_message?: string | null;
   active_role?: string | null;
   active_role_label?: string | null;
@@ -141,6 +172,7 @@ export interface JobStatusResponse {
   job_id: string;
   status: string;
   current_stage: string;
+  output_language?: OutputLanguage;
   current_stage_label: string;
   current_stage_description: string;
   current_stage_order: number;
@@ -184,6 +216,7 @@ export interface SavedJobDraft {
   status?: string;
   currentStageLabel?: string;
   progressPercent?: number;
+  outputLanguage?: OutputLanguage;
   apiUrl?: string;
   statusUrl?: string;
   frontendPath?: string;
@@ -204,6 +237,7 @@ export interface RecentJobRecord {
   status: string;
   currentStageLabel: string;
   progressPercent: number;
+  outputLanguage?: OutputLanguage;
   sourceCount: number;
   fetchedSourceCount: number;
   failedSourceCount: number;

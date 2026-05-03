@@ -8,6 +8,9 @@ class LLMProviderConfig:
     base_url: str
     api_key: str
     model_name: str
+    request_timeout_seconds: float = 240.0
+    request_max_retries: int = 1
+    request_retry_backoff_seconds: float = 1.0
 
     @property
     def is_configured(self) -> bool:

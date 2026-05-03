@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import base64
 import json
+from io import BytesIO
 from pathlib import Path
 
 from pptx import Presentation
+from pptx.enum.shapes import MSO_SHAPE
 
 from app.config import Settings
 from app.tests.test_intake_flow import wait_for_terminal_status
@@ -22,6 +25,33 @@ def _create_completed_job(client, *, topic: str, goal: str, focus_points: list[s
     job_id = response.json()["job_id"]
     wait_for_terminal_status(client, job_id)
     return job_id
+
+
+def _build_presentation_template_bytes() -> bytes:
+    presentation = Presentation()
+    slide = presentation.slides.add_slide(presentation.slide_layouts[6])
+    slide.shapes.add_textbox(914400, 457200, 9144000, 457200).text = "Research Worker PPT Template"
+    slide.shapes.add_textbox(914400, 1005840, 9144000, 457200).text = "{{presentation_title}}"
+    slide.shapes.add_textbox(914400, 1645920, 9144000, 3657600).text = "{{slides}}"
+    slide.shapes.add_textbox(914400, 5577840, 9144000, 914400).text = "{{sources}}"
+
+    buffer = BytesIO()
+    presentation.save(buffer)
+    return buffer.getvalue()
+
+
+def _build_plain_presentation_template_bytes() -> bytes:
+    presentation = Presentation()
+    for index in range(3):
+        slide = presentation.slides.add_slide(presentation.slide_layouts[6])
+        slide.shapes.add_shape(MSO_SHAPE.RECTANGLE, 0, 0, 609600, 6858000)
+        slide.shapes.add_textbox(685800, 274320, 4114800, 274320).text = "Executive Template Brand"
+        slide.shapes.add_textbox(685800, 1005840, 6400800, 457200).text = "Template title placeholder"
+        slide.shapes.add_textbox(685800, 1645920, 6400800, 2743200).text = f"Template content placeholder {index + 1}"
+
+    buffer = BytesIO()
+    presentation.save(buffer)
+    return buffer.getvalue()
 
 
 def test_generate_presentation_export_renders_deterministic_fallback_pptx_without_provider(client, settings: Settings, tmp_path: Path):
@@ -69,7 +99,91 @@ def test_generate_presentation_export_renders_deterministic_fallback_pptx_withou
     )
     assert "AI market research" in slide_text
     assert "board-ready deck" in slide_text
+    assert "Market sizing lens" in slide_text
+    assert "Competitive landscape" in slide_text
+    assert "Porter's Five Forces" in slide_text
     assert "Source coverage" in slide_text or "Sources" in slide_text
+
+
+def test_generate_presentation_export_fills_uploaded_pptx_template(client, settings: Settings, tmp_path: Path):
+    job_id = _create_completed_job(
+        client,
+        topic="PPT template export",
+        goal="Fill a user supplied PowerPoint template with research output",
+        focus_points=["template placeholders", "source coverage"],
+    )
+
+    template_bytes = _build_presentation_template_bytes()
+    response = client.post(
+        f"/api/jobs/{job_id}/presentation",
+        json={
+            "user_prompt": "Use the uploaded deck template and keep source coverage visible.",
+            "template_filename": "leadership-template.pptx",
+            "template_content_base64": base64.b64encode(template_bytes).decode("ascii"),
+        },
+    )
+
+    assert response.status_code == 201
+    body = response.json()
+    assert body["job_id"] == job_id
+    assert body["file_name"].endswith(".pptx")
+
+    download_response = client.get(body["download_url"])
+    assert download_response.status_code == 200
+
+    local_copy = tmp_path / body["file_name"]
+    local_copy.write_bytes(download_response.content)
+    presentation = Presentation(str(local_copy))
+    slide_text = "\n".join(
+        shape.text
+        for slide in presentation.slides
+        for shape in slide.shapes
+        if hasattr(shape, "text")
+    )
+
+    assert "Research Worker PPT Template" in slide_text
+    assert "{{slides}}" not in slide_text
+    assert "PPT template export" in slide_text
+    assert "Source coverage" in slide_text or "Sources:" in slide_text
+
+
+def test_generate_presentation_export_applies_plain_pptx_template_without_placeholders(client, settings: Settings, tmp_path: Path):
+    job_id = _create_completed_job(
+        client,
+        topic="Plain PPT template export",
+        goal="Use a PowerPoint template as the visible generation format without requiring placeholders",
+        focus_points=["template style", "slide generation"],
+    )
+
+    template_bytes = _build_plain_presentation_template_bytes()
+    response = client.post(
+        f"/api/jobs/{job_id}/presentation",
+        json={
+            "user_prompt": "Use the plain uploaded template styling for the final board deck.",
+            "template_filename": "plain-board-template.pptx",
+            "template_content_base64": base64.b64encode(template_bytes).decode("ascii"),
+        },
+    )
+
+    assert response.status_code == 201
+    body = response.json()
+    download_response = client.get(body["download_url"])
+    assert download_response.status_code == 200
+
+    local_copy = tmp_path / body["file_name"]
+    local_copy.write_bytes(download_response.content)
+    presentation = Presentation(str(local_copy))
+    slide_text = "\n".join(
+        shape.text
+        for slide in presentation.slides
+        for shape in slide.shapes
+        if hasattr(shape, "text")
+    )
+
+    assert "Executive Template Brand" in slide_text
+    assert "Template content placeholder" not in slide_text
+    assert "Plain PPT template export" in slide_text
+    assert "Source coverage" in slide_text
 
 
 def test_generate_presentation_export_uses_configured_provider_when_available(client, settings: Settings, monkeypatch):
@@ -122,6 +236,15 @@ def test_generate_presentation_export_uses_configured_provider_when_available(cl
 
     app = create_app(settings=configured_settings)
     with TestClient(app) as configured_client:
+        auth_response = configured_client.post(
+            "/api/auth/register",
+            json={
+                "email": "provider-test@example.com",
+                "password": "test-password",
+                "display_name": "Provider Test",
+            },
+        )
+        assert auth_response.status_code == 201
         job_id = _create_completed_job(
             configured_client,
             topic="Configured provider deck",

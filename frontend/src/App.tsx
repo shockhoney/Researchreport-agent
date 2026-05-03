@@ -2,21 +2,26 @@ import { useEffect, useRef, useState } from "react";
 import { RecentJobsPanel } from "./components/RecentJobsPanel";
 import { ResearchForm } from "./components/ResearchForm";
 import { ResearchReport } from "./components/ResearchReport";
+import { SignalField } from "./components/SignalField";
 import { WorkflowTimeline } from "./components/WorkflowTimeline";
-import { createJob, deleteJob, getJob, getJobEventsUrl, getJobReport, getJobStatus, getJobTrace, getJobs } from "./lib/api";
-import { listJobDrafts, loadJobDraft, removeJobDraft, saveJobDraft } from "./lib/storage";
+import { createJob, deleteJob, getCurrentUser, getJob, getJobEventsUrl, getJobReport, getJobStatus, getJobTrace, getJobs, login, logout, register, resumeJob } from "./lib/api";
+import { UI_COPY, getLanguageName, getRoleLabel, getStatusLabel, getStageCopy } from "./lib/i18n";
+import { clearJobDrafts, listJobDrafts, loadJobDraft, loadOutputLanguage, removeJobDraft, saveJobDraft, saveOutputLanguage } from "./lib/storage";
 import type {
+  AuthUser,
   JobDetailResponse,
   JobListItemResponse,
   JobStatusResponse,
   JobTraceItem,
+  OutputLanguage,
+  RecentJobRecord,
   ReportSnapshot,
   ResearchFormState,
-  RecentJobRecord,
   SavedJobDraft,
 } from "./lib/types";
 
 type RouteState = { kind: "home" } | { kind: "job"; jobId: string };
+type AuthMode = "login" | "register";
 
 function resolveRoute(pathname: string): RouteState {
   const match = pathname.match(/^\/jobs\/([^/]+)\/?$/);
@@ -30,8 +35,8 @@ function focusPointsToArray(text: string): string[] {
     .filter(Boolean);
 }
 
-function formatFocusPoints(points: string[]): string[] {
-  return points.length > 0 ? points : ["No focus points saved on this device."];
+function formatFocusPoints(points: string[], language: OutputLanguage): string[] {
+  return points.length > 0 ? points : [UI_COPY[language].noFocusPoints];
 }
 
 function safeParseDate(value: string | null | undefined): number {
@@ -43,7 +48,17 @@ function safeParseDate(value: string | null | undefined): number {
   return Number.isNaN(parsed) ? 0 : parsed;
 }
 
-function jobListItemToRecentJob(job: JobListItemResponse): RecentJobRecord {
+function formatDateTime(value: string | null | undefined, language: OutputLanguage): string {
+  if (!value) {
+    return UI_COPY[language].unknownTime;
+  }
+
+  const parsed = new Date(value);
+  return Number.isNaN(parsed.getTime()) ? UI_COPY[language].unknownTime : parsed.toLocaleString();
+}
+
+function jobListItemToRecentJob(job: JobListItemResponse, language: OutputLanguage): RecentJobRecord {
+  const stageCopy = getStageCopy(job.current_stage, language, job.current_stage_label ?? job.current_stage);
   return {
     jobId: job.id,
     topic: job.topic,
@@ -51,8 +66,9 @@ function jobListItemToRecentJob(job: JobListItemResponse): RecentJobRecord {
     focusPoints: job.focus_points ?? [],
     createdAt: job.created_at ?? job.createdAt ?? job.updated_at ?? job.updatedAt ?? null,
     status: job.status ?? job.report?.status ?? "unknown",
-    currentStageLabel: job.current_stage_label ?? job.current_stage ?? "Unknown stage",
+    currentStageLabel: stageCopy.label,
     progressPercent: job.progress_percent ?? 0,
+    outputLanguage: job.output_language ?? "zh",
     sourceCount: job.source_count ?? 0,
     fetchedSourceCount: job.fetched_source_count ?? 0,
     failedSourceCount: job.failed_source_count ?? 0,
@@ -63,7 +79,7 @@ function jobListItemToRecentJob(job: JobListItemResponse): RecentJobRecord {
   };
 }
 
-function savedDraftToRecentJob(draft: SavedJobDraft): RecentJobRecord {
+function savedDraftToRecentJob(draft: SavedJobDraft, language: OutputLanguage): RecentJobRecord {
   return {
     jobId: draft.jobId,
     topic: draft.topic,
@@ -71,9 +87,9 @@ function savedDraftToRecentJob(draft: SavedJobDraft): RecentJobRecord {
     focusPoints: draft.focusPoints,
     createdAt: draft.createdAt ?? null,
     status: draft.status ?? draft.report?.status ?? "cached",
-    currentStageLabel:
-      draft.currentStageLabel ?? (draft.queryPlan?.length ? "Saved research draft" : "Saved draft"),
+    currentStageLabel: draft.currentStageLabel ?? (draft.queryPlan?.length ? UI_COPY[language].savedResearchDraft : UI_COPY[language].savedDraft),
     progressPercent: draft.progressPercent ?? (draft.report ? 100 : 0),
+    outputLanguage: draft.outputLanguage ?? "zh",
     sourceCount: draft.sourceCount ?? 0,
     fetchedSourceCount: draft.fetchedSourceCount ?? 0,
     failedSourceCount: draft.failedSourceCount ?? 0,
@@ -97,6 +113,7 @@ function mergeRecentJob(base: RecentJobRecord | undefined, next: RecentJobRecord
     status: next.status || base.status,
     currentStageLabel: next.currentStageLabel || base.currentStageLabel,
     progressPercent: next.progressPercent ?? base.progressPercent,
+    outputLanguage: next.outputLanguage ?? base.outputLanguage,
     sourceCount: next.sourceCount ?? base.sourceCount,
     fetchedSourceCount: next.fetchedSourceCount ?? base.fetchedSourceCount,
     failedSourceCount: next.failedSourceCount ?? base.failedSourceCount,
@@ -111,16 +128,16 @@ function sortRecentJobs(jobs: RecentJobRecord[]): RecentJobRecord[] {
   return [...jobs].sort((left, right) => safeParseDate(right.createdAt) - safeParseDate(left.createdAt));
 }
 
-function mergeRecentJobs(serverJobs: JobListItemResponse[], cachedDrafts: SavedJobDraft[]): RecentJobRecord[] {
+function mergeRecentJobs(serverJobs: JobListItemResponse[], cachedDrafts: SavedJobDraft[], language: OutputLanguage): RecentJobRecord[] {
   const merged = new Map<string, RecentJobRecord>();
 
   for (const draft of cachedDrafts) {
-    const recent = savedDraftToRecentJob(draft);
+    const recent = savedDraftToRecentJob(draft, language);
     merged.set(recent.jobId, recent);
   }
 
   for (const job of serverJobs) {
-    const recent = jobListItemToRecentJob(job);
+    const recent = jobListItemToRecentJob(job, language);
     merged.set(recent.jobId, mergeRecentJob(merged.get(recent.jobId), recent));
   }
 
@@ -154,6 +171,7 @@ function toSavedDraft(
     status: status?.status ?? job.status,
     currentStageLabel: status?.current_stage_label ?? job.current_stage,
     progressPercent: status?.progress_percent ?? job.progress_percent,
+    outputLanguage: status?.output_language ?? job.output_language ?? "zh",
     apiUrl: job.api_url,
     statusUrl: job.status_url,
     frontendPath: job.frontend_path,
@@ -173,11 +191,20 @@ export default function App() {
     goal: "",
     focusPointsText: "",
   });
+  const [outputLanguage, setOutputLanguage] = useState<OutputLanguage>(() => loadOutputLanguage());
+  const [currentUser, setCurrentUser] = useState<AuthUser | null>(null);
+  const [authLoading, setAuthLoading] = useState(true);
+  const [authMode, setAuthMode] = useState<AuthMode>("login");
+  const [authForm, setAuthForm] = useState({ email: "", password: "", displayName: "" });
+  const [authError, setAuthError] = useState<string | null>(null);
+  const [authSubmitting, setAuthSubmitting] = useState(false);
   const [recentJobs, setRecentJobs] = useState<RecentJobRecord[]>([]);
   const [recentJobsLoading, setRecentJobsLoading] = useState(false);
   const [recentJobsError, setRecentJobsError] = useState<string | null>(null);
   const [recentJobsReloadToken, setRecentJobsReloadToken] = useState(0);
   const [deletingJobId, setDeletingJobId] = useState<string | null>(null);
+  const [resumingJobId, setResumingJobId] = useState<string | null>(null);
+  const [jobReloadToken, setJobReloadToken] = useState(0);
   const [job, setJob] = useState<SavedJobDraft | null>(null);
   const [status, setStatus] = useState<JobStatusResponse | null>(null);
   const [report, setReport] = useState<ReportSnapshot | null>(null);
@@ -187,6 +214,7 @@ export default function App() {
   const [statusError, setStatusError] = useState<string | null>(null);
   const [reportError, setReportError] = useState<string | null>(null);
   const [traceError, setTraceError] = useState<string | null>(null);
+  const [resumeError, setResumeError] = useState<string | null>(null);
   const currentJobRef = useRef<JobDetailResponse | null>(null);
   const currentReportRef = useRef<ReportSnapshot | null>(null);
   const latestReportIdRef = useRef<string | null>(null);
@@ -203,7 +231,41 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if (route.kind !== "home") {
+    saveOutputLanguage(outputLanguage);
+  }, [outputLanguage]);
+
+  useEffect(() => {
+    let cancelled = false;
+
+    async function loadSession() {
+      setAuthLoading(true);
+      try {
+        const user = await getCurrentUser();
+        if (!cancelled) {
+          setCurrentUser(user);
+          setAuthError(null);
+        }
+      } catch {
+        if (!cancelled) {
+          setCurrentUser(null);
+          setAuthError(UI_COPY[outputLanguage].auth.sessionExpired);
+        }
+      } finally {
+        if (!cancelled) {
+          setAuthLoading(false);
+        }
+      }
+    }
+
+    void loadSession();
+
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (authLoading || currentUser === null || route.kind !== "home") {
       return;
     }
 
@@ -219,9 +281,9 @@ export default function App() {
           return;
         }
 
-        setRecentJobs(mergeRecentJobs(serverJobs, cachedDrafts));
+        setRecentJobs(mergeRecentJobs(serverJobs, cachedDrafts, outputLanguage));
         if (cachedDrafts.length > 0 && serverJobs.length === 0) {
-          setRecentJobsError("The server returned no recent jobs yet, so local cache is being used as a backup.");
+          setRecentJobsError(UI_COPY[outputLanguage].serverHistoryFallback);
         }
       } catch (error) {
         if (cancelled) {
@@ -229,15 +291,13 @@ export default function App() {
         }
 
         const cachedDrafts = listJobDrafts();
-        setRecentJobs(mergeRecentJobs([], cachedDrafts));
+        setRecentJobs(mergeRecentJobs([], cachedDrafts, outputLanguage));
         setRecentJobsError(
           cachedDrafts.length > 0
-            ? `Unable to load server history. Showing cached jobs from this device. ${
-                error instanceof Error ? error.message : "Unknown history loading error."
-              }`
+            ? `${UI_COPY[outputLanguage].cachedHistoryPrefix}${error instanceof Error ? ` ${error.message}` : ""}`
             : error instanceof Error
               ? error.message
-              : "Unable to load recent jobs."
+              : UI_COPY[outputLanguage].readHistoryError
         );
       } finally {
         if (!cancelled) {
@@ -251,9 +311,13 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [route.kind, recentJobsReloadToken]);
+  }, [authLoading, currentUser, route.kind, recentJobsReloadToken, outputLanguage]);
 
   useEffect(() => {
+    if (authLoading || currentUser === null) {
+      return;
+    }
+
     const activeJobId = route.kind === "job" ? route.jobId : null;
 
     if (activeJobId === null) {
@@ -264,6 +328,7 @@ export default function App() {
       setReportError(null);
       setTrace([]);
       setTraceError(null);
+      setResumeError(null);
       return;
     }
 
@@ -275,6 +340,7 @@ export default function App() {
     setReportError(null);
     setTrace([]);
     setTraceError(null);
+    setResumeError(null);
     currentJobRef.current = null;
     currentReportRef.current = cachedReport;
     latestReportIdRef.current = isFullReport(cachedReport) ? cachedReport.id : null;
@@ -323,7 +389,7 @@ export default function App() {
         setReportError(null);
       } catch (error) {
         if (!cancelled) {
-          const message = error instanceof Error ? error.message : "Unable to load report.";
+          const message = error instanceof Error ? error.message : UI_COPY[outputLanguage].readReportError;
           if (!message.includes("404")) {
             setReportError(message);
           }
@@ -342,7 +408,7 @@ export default function App() {
         setTraceError(null);
       } catch (error) {
         if (!cancelled) {
-          const message = error instanceof Error ? error.message : "Unable to load trace.";
+          const message = error instanceof Error ? error.message : UI_COPY[outputLanguage].readTraceError;
           if (!message.includes("404")) {
             setTraceError(message);
           }
@@ -378,7 +444,7 @@ export default function App() {
         await applyJobSnapshot(nextJob, nextStatus);
       } catch (error) {
         if (!cancelled) {
-          setStatusError(error instanceof Error ? error.message : "Unable to load status.");
+          setStatusError(error instanceof Error ? error.message : UI_COPY[outputLanguage].readStatusError);
         }
       }
     }
@@ -409,7 +475,7 @@ export default function App() {
       }
 
       try {
-        eventSource = new EventSource(getJobEventsUrl(currentJobId));
+        eventSource = new EventSource(getJobEventsUrl(currentJobId), { withCredentials: true });
       } catch {
         startPollingFallback();
         return;
@@ -437,7 +503,7 @@ export default function App() {
           void refreshTrace();
         } catch (error) {
           if (!cancelled) {
-            setStatusError(error instanceof Error ? error.message : "Unable to parse live status update.");
+            setStatusError(error instanceof Error ? error.message : UI_COPY[outputLanguage].parseSseError);
           }
         }
       });
@@ -465,7 +531,52 @@ export default function App() {
       eventSource?.close();
       stopPollingFallback();
     };
-  }, [route]);
+  }, [authLoading, currentUser, route, outputLanguage, jobReloadToken]);
+
+  async function handleAuthSubmit() {
+    setAuthError(null);
+    setAuthSubmitting(true);
+
+    try {
+      const payload = {
+        email: authForm.email.trim(),
+        password: authForm.password,
+      };
+      const response =
+        authMode === "register"
+          ? await register({ ...payload, display_name: authForm.displayName.trim() || null })
+          : await login(payload);
+      setCurrentUser(response.user);
+      setAuthForm({ email: "", password: "", displayName: "" });
+      setRecentJobsReloadToken((current) => current + 1);
+    } catch (error) {
+      setAuthError(
+        error instanceof Error
+          ? error.message
+          : authMode === "register"
+            ? UI_COPY[outputLanguage].auth.registerFailed
+            : UI_COPY[outputLanguage].auth.loginFailed
+      );
+    } finally {
+      setAuthSubmitting(false);
+    }
+  }
+
+  async function handleLogout() {
+    try {
+      await logout();
+    } finally {
+      clearJobDrafts();
+      setCurrentUser(null);
+      setRecentJobs([]);
+      setJob(null);
+      setStatus(null);
+      setReport(null);
+      setTrace([]);
+      setRoute({ kind: "home" });
+      window.history.pushState({}, "", "/");
+    }
+  }
 
   async function handleCreateJob() {
     setSubmissionError(null);
@@ -474,14 +585,16 @@ export default function App() {
     try {
       const focusPoints = focusPointsToArray(form.focusPointsText);
       if (focusPoints.length === 0) {
-        throw new Error("Please add at least one focus point.");
+        throw new Error(UI_COPY[outputLanguage].createFocusError);
       }
 
-      const response = await createJob({
+      const createPayload = {
         topic: form.topic.trim(),
         goal: form.goal.trim(),
         focus_points: focusPoints,
-      });
+        output_language: outputLanguage,
+      };
+      const response = await createJob(createPayload);
 
       const snapshot: SavedJobDraft = {
         jobId: response.job_id,
@@ -492,6 +605,7 @@ export default function App() {
         status: response.status,
         currentStageLabel: response.current_stage,
         progressPercent: response.progress_percent,
+        outputLanguage: response.output_language ?? outputLanguage,
         apiUrl: response.api_url,
         statusUrl: response.status_url,
         frontendPath: response.frontend_path,
@@ -508,7 +622,7 @@ export default function App() {
       setRoute({ kind: "job", jobId: response.job_id });
       window.history.pushState({}, "", response.frontend_path);
     } catch (error) {
-      setSubmissionError(error instanceof Error ? error.message : "Unable to create job.");
+      setSubmissionError(error instanceof Error ? error.message : UI_COPY[outputLanguage].createJobError);
     } finally {
       setIsSubmitting(false);
     }
@@ -532,236 +646,440 @@ export default function App() {
     window.history.pushState({}, "", frontendPath ?? `/jobs/${jobId}`);
   }
 
-  async function handleDeleteRecentJob(job: RecentJobRecord) {
-    const confirmed = window.confirm(`Delete the history record for "${job.topic}"?`);
+  async function handleDeleteRecentJob(jobToDelete: RecentJobRecord) {
+    const confirmed = window.confirm(UI_COPY[outputLanguage].deleteConfirm(jobToDelete.topic));
     if (!confirmed) {
       return;
     }
 
-    setDeletingJobId(job.jobId);
+    setDeletingJobId(jobToDelete.jobId);
     setRecentJobsError(null);
 
     try {
-      if (job.origin === "server") {
-        await deleteJob(job.jobId);
+      if (jobToDelete.origin === "server") {
+        await deleteJob(jobToDelete.jobId);
       }
-      removeJobDraft(job.jobId);
-      setRecentJobs((current) => current.filter((item) => item.jobId !== job.jobId));
+      removeJobDraft(jobToDelete.jobId);
+      setRecentJobs((current) => current.filter((item) => item.jobId !== jobToDelete.jobId));
       setRecentJobsReloadToken((current) => current + 1);
     } catch (error) {
-      setRecentJobsError(error instanceof Error ? error.message : "Unable to delete the selected history record.");
+      setRecentJobsError(error instanceof Error ? error.message : UI_COPY[outputLanguage].deleteHistoryError);
     } finally {
       setDeletingJobId(null);
     }
   }
 
-  const jobInfo = job ?? null;
-  const focusPoints = jobInfo ? formatFocusPoints(jobInfo.focusPoints) : [];
-  const sourceCount = status?.source_count ?? jobInfo?.sourceCount ?? 0;
-  const reportStatus = status?.report?.status ?? jobInfo?.report?.status ?? "not generated yet";
-  const reportSnapshot = report ?? jobInfo?.report ?? null;
-  const reportLoading = route.kind === "job" && !reportSnapshot && status?.status !== "failed";
+  async function handleResumeJob(jobId: string, frontendPath?: string) {
+    setResumingJobId(jobId);
+    setResumeError(null);
+    setStatusError(null);
 
-  return (
-    <div className="app-shell">
-      <div className="absolute inset-0 -z-10 bg-[radial-gradient(circle_at_top_left,_rgba(102,214,255,0.18),_transparent_30%),radial-gradient(circle_at_top_right,_rgba(65,184,239,0.16),_transparent_28%),linear-gradient(180deg,_#020711_0%,_#07111f_55%,_#020711_100%)]" />
-      <div className="absolute inset-0 -z-10 bg-radial-grid bg-[length:24px_24px] opacity-[0.18]" />
+    try {
+      const nextStatus = await resumeJob(jobId);
+      setStatus(nextStatus);
+      setRecentJobsReloadToken((current) => current + 1);
+      if (route.kind !== "job" || route.jobId !== jobId) {
+        setRoute({ kind: "job", jobId });
+        window.history.pushState({}, "", frontendPath ?? `/jobs/${jobId}`);
+      }
+      setJobReloadToken((current) => current + 1);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : UI_COPY[outputLanguage].resumeJobError;
+      setResumeError(message);
+      if (route.kind !== "job") {
+        setRecentJobsError(message);
+      }
+    } finally {
+      setResumingJobId(null);
+    }
+  }
 
-      <main className="mx-auto flex min-h-screen w-full max-w-[1280px] flex-col gap-8 px-6 py-8 lg:px-10">
-        <header className="glass-panel flex flex-col gap-4 px-6 py-5 lg:flex-row lg:items-end lg:justify-between">
-          <div>
-            <p className="eyebrow">Field Research MVP</p>
-            <h1 className="headline mt-2">Research Worker</h1>
-            <p className="mt-2 max-w-3xl text-sm leading-6 text-muted">
-              Input a research topic, create a job, and watch the research workflow progress while the backend
-              grows toward the full report pipeline.
-            </p>
+  const copy = UI_COPY[outputLanguage];
+  if (authLoading || currentUser === null) {
+    const authCopy = copy.auth;
+    const isRegistering = authMode === "register";
+
+    return (
+      <div className="app-shell auth-shell">
+        <SignalField mode="hero" />
+        <div className="vignette-layer" aria-hidden="true" />
+        <div className="scan-layer" aria-hidden="true" />
+
+        <header className="top-nav">
+          <div className="brand-lockup auth-brand" aria-label="Research Worker">
+            <span className="brand-name">Research Worker</span>
+            <span className="brand-caption">{copy.brandCaption}</span>
           </div>
-
-          <div className="flex flex-wrap gap-3 text-xs font-semibold uppercase tracking-[0.18em] text-accent-soft">
-            <span className="chip">React + TypeScript</span>
-            <span className="chip">Tailwind CSS</span>
-            <span className="chip">FastAPI API</span>
+          <div className="nav-tools">
+            <div className="global-language-control" aria-label={copy.globalLanguage}>
+              <span>{copy.globalLanguage}</span>
+              <div className="language-segments">
+                <button
+                  type="button"
+                  className={outputLanguage === "zh" ? "is-selected" : ""}
+                  onClick={() => setOutputLanguage("zh")}
+                  aria-pressed={outputLanguage === "zh"}
+                >
+                  中文
+                </button>
+                <button
+                  type="button"
+                  className={outputLanguage === "en" ? "is-selected" : ""}
+                  onClick={() => setOutputLanguage("en")}
+                  aria-pressed={outputLanguage === "en"}
+                >
+                  English
+                </button>
+              </div>
+            </div>
           </div>
         </header>
 
-        {route.kind === "home" ? (
-          <section className="space-y-6">
-            <div className="grid gap-6 lg:grid-cols-[1.15fr_0.85fr]">
-              <div className="glass-panel p-6 lg:p-8">
-                <div className="max-w-2xl">
-                  <p className="eyebrow">Intake</p>
-                  <h2 className="mt-3 text-3xl font-semibold text-text">Start with a clear research question.</h2>
-                  <p className="mt-3 text-sm leading-6 text-muted">
-                    This slice creates the job, persists it, and walks through a real research skeleton. Live
-                    source discovery, drafting, report retrieval, and citation mapping are now in place.
-                  </p>
-                </div>
+        <main className="auth-main">
+          <section className="auth-panel">
+            <p className="microcopy">{authCopy.kicker}</p>
+            <h1>{authCopy.title}</h1>
+            <p>{authLoading ? authCopy.loading : authCopy.subtitle}</p>
 
-                <div className="mt-8">
-                  <ResearchForm
-                    value={form}
-                    isSubmitting={isSubmitting}
-                    error={submissionError}
-                    onChange={setForm}
-                    onSubmit={handleCreateJob}
+            {!authLoading ? (
+              <form
+                className="auth-form"
+                onSubmit={(event) => {
+                  event.preventDefault();
+                  void handleAuthSubmit();
+                }}
+              >
+                <label>
+                  <span>{authCopy.email}</span>
+                  <input
+                    type="email"
+                    value={authForm.email}
+                    placeholder={authCopy.emailPlaceholder}
+                    autoComplete="email"
+                    onChange={(event) => setAuthForm((current) => ({ ...current, email: event.target.value }))}
+                    required
                   />
+                </label>
+                {isRegistering ? (
+                  <label>
+                    <span>{authCopy.displayName}</span>
+                    <input
+                      type="text"
+                      value={authForm.displayName}
+                      placeholder={authCopy.displayNamePlaceholder}
+                      autoComplete="name"
+                      onChange={(event) => setAuthForm((current) => ({ ...current, displayName: event.target.value }))}
+                    />
+                  </label>
+                ) : null}
+                <label>
+                  <span>{authCopy.password}</span>
+                  <input
+                    type="password"
+                    value={authForm.password}
+                    placeholder={authCopy.passwordPlaceholder}
+                    autoComplete={isRegistering ? "new-password" : "current-password"}
+                    minLength={isRegistering ? 8 : 1}
+                    onChange={(event) => setAuthForm((current) => ({ ...current, password: event.target.value }))}
+                    required
+                  />
+                </label>
+                {authError ? (
+                  <div className="form-error" role="alert">
+                    {authError}
+                  </div>
+                ) : null}
+                <button className="primary-command" type="submit" disabled={authSubmitting}>
+                  {authSubmitting ? authCopy.submitting : isRegistering ? authCopy.submitRegister : authCopy.submitLogin}
+                  <span aria-hidden="true">-&gt;</span>
+                </button>
+                <button
+                  className="text-button auth-mode-switch"
+                  type="button"
+                  onClick={() => {
+                    setAuthMode(isRegistering ? "login" : "register");
+                    setAuthError(null);
+                  }}
+                >
+                  {isRegistering ? authCopy.switchToLogin : authCopy.switchToRegister}
+                </button>
+              </form>
+            ) : null}
+          </section>
+        </main>
+      </div>
+    );
+  }
+
+  const jobInfo = job ?? null;
+  const focusPoints = jobInfo ? formatFocusPoints(jobInfo.focusPoints, outputLanguage) : [];
+  const progress = Math.max(0, Math.min(100, status?.progress_percent ?? jobInfo?.progressPercent ?? 0));
+  const sourceCount = status?.source_count ?? jobInfo?.sourceCount ?? 0;
+  const readableSourceCount = status?.fetched_source_count ?? jobInfo?.fetchedSourceCount ?? 0;
+  const failedSourceCount = status?.failed_source_count ?? jobInfo?.failedSourceCount ?? 0;
+  const queryCount = status?.queries.length ?? jobInfo?.queryPlan?.length ?? 0;
+  const reportStatus = status?.report?.status ?? jobInfo?.report?.status ?? "not_generated_yet";
+  const currentOutputLanguage = status?.output_language ?? jobInfo?.outputLanguage ?? outputLanguage;
+  const currentStageCopy = getStageCopy(status?.current_stage, outputLanguage, status?.current_stage_label ?? jobInfo?.currentStageLabel);
+  const activeRoleLabel = getRoleLabel(status?.active_role, outputLanguage, status?.active_role_label);
+  const reportSnapshot = report ?? jobInfo?.report ?? null;
+  const reportLoading = route.kind === "job" && !reportSnapshot && status?.status !== "failed";
+  const activeRouteJobId = route.kind === "job" ? route.jobId : null;
+  const canResumeCurrentJob = activeRouteJobId !== null && (status?.status ?? jobInfo?.status) === "failed";
+  const recentSourceTotal = recentJobs.reduce((total, item) => total + item.sourceCount, 0);
+  const runningRecentJobs = recentJobs.filter((item) => item.status === "running").length;
+  const progressDialStyle = {
+    background: `conic-gradient(#e6ff69 ${progress * 3.6}deg, rgba(255, 255, 255, 0.08) 0deg)`,
+  };
+
+  return (
+    <div className="app-shell">
+      <SignalField mode={route.kind === "home" ? "hero" : "ambient"} />
+      <div className="vignette-layer" aria-hidden="true" />
+      <div className="scan-layer" aria-hidden="true" />
+
+      <header className="top-nav">
+        <button className="brand-lockup" type="button" onClick={goHome} aria-label={copy.job.back}>
+          <span className="brand-name">Research Worker</span>
+          <span className="brand-caption">{copy.brandCaption}</span>
+        </button>
+        <div className="nav-status" aria-live="polite">
+          <span className="status-dot" aria-hidden="true" />
+          {route.kind === "home" ? copy.navHome : copy.navJob}
+        </div>
+        <div className="nav-tools">
+          <div className="global-language-control" aria-label={copy.globalLanguage}>
+            <span>{copy.globalLanguage}</span>
+            <div className="language-segments">
+              <button
+                type="button"
+                className={outputLanguage === "zh" ? "is-selected" : ""}
+                onClick={() => setOutputLanguage("zh")}
+                aria-pressed={outputLanguage === "zh"}
+              >
+                中文
+              </button>
+              <button
+                type="button"
+                className={outputLanguage === "en" ? "is-selected" : ""}
+                onClick={() => setOutputLanguage("en")}
+                aria-pressed={outputLanguage === "en"}
+              >
+                English
+              </button>
+            </div>
+          </div>
+          <div className="account-chip">
+            <span>{currentUser.display_name || currentUser.email}</span>
+            <button type="button" onClick={() => void handleLogout()}>
+              {copy.auth.logout}
+            </button>
+          </div>
+          <div className="nav-readout">
+            <span>{recentJobs.length} {copy.jobsUnit}</span>
+            <span>{route.kind === "job" ? `${progress}%` : `${runningRecentJobs} ${copy.runningUnit}`}</span>
+          </div>
+        </div>
+      </header>
+
+      <main className="app-main">
+        {route.kind === "home" ? (
+          <section className="launch-layout">
+            <div className="launch-hero">
+              <p className="microcopy">{copy.hero.micro}</p>
+              <h1 className="hero-title">
+                <span>{copy.hero.title}</span>
+                <span className="hero-title-sub">{copy.hero.subtitle}</span>
+              </h1>
+              <p className="hero-lede">{copy.hero.lede}</p>
+
+              <div className="hero-token-board" aria-label={copy.hero.boardAria}>
+                <div>
+                  <span className="board-label">{copy.hero.recentJobs}</span>
+                  <strong>{String(recentJobs.length).padStart(2, "0")}</strong>
+                </div>
+                <div>
+                  <span className="board-label">{copy.hero.sources}</span>
+                  <strong>{String(recentSourceTotal).padStart(2, "0")}</strong>
+                </div>
+                <div>
+                  <span className="board-label">{copy.hero.live}</span>
+                  <strong>{String(runningRecentJobs).padStart(2, "0")}</strong>
                 </div>
               </div>
+            </div>
 
-              <aside className="space-y-6">
-                <div className="glass-panel p-6">
-                  <p className="eyebrow">What this slice does</p>
-                  <ul className="mt-4 space-y-3 text-sm leading-6 text-muted">
-                    <li>Creates a job through <code>POST /api/jobs</code>.</li>
-                    <li>Persists the current draft in local storage for refresh-safe detail rendering.</li>
-                    <li>Steps through search, fetch, cleaning, drafting, and citation mapping via the status API.</li>
-                  </ul>
-                </div>
-
-                <div className="glass-panel p-6">
-                  <p className="eyebrow">Recommended next slice</p>
-                  <p className="mt-4 text-sm leading-6 text-muted">
-                    Harden provider/runtime failures and then decide the first concrete Redis / Chroma responsibilities.
-                  </p>
-                </div>
-              </aside>
+            <div className="launch-console" id="launch-console">
+              <div className="console-topline">
+                <span>{copy.launch.title}</span>
+                <span>{copy.launch.apiOnline}</span>
+              </div>
+              <ResearchForm
+                language={outputLanguage}
+                value={form}
+                isSubmitting={isSubmitting}
+                error={submissionError}
+                onChange={setForm}
+                onSubmit={handleCreateJob}
+              />
             </div>
 
             <RecentJobsPanel
+              language={outputLanguage}
               jobs={recentJobs}
               loading={recentJobsLoading}
               error={recentJobsError}
               onOpenJob={openJob}
+              onResumeJob={handleResumeJob}
               onDeleteJob={handleDeleteRecentJob}
               onRefresh={() => setRecentJobsReloadToken((current) => current + 1)}
               deletingJobId={deletingJobId}
+              resumingJobId={resumingJobId}
             />
           </section>
         ) : (
-          <section className="grid gap-6 lg:grid-cols-[1.08fr_0.92fr]">
-            <div className="space-y-6">
-              <div className="glass-panel p-6 lg:p-8">
-                <div className="flex flex-col gap-4 lg:flex-row lg:items-start lg:justify-between">
-                  <div>
-                    <p className="eyebrow">Job detail</p>
-                    <h2 className="mt-3 text-3xl font-semibold text-text">{jobInfo?.topic ?? "Research job"}</h2>
-                    <p className="mt-3 max-w-2xl text-sm leading-6 text-muted">
-                      {jobInfo?.goal ??
-                        "The job was created successfully. This panel will keep showing the current job snapshot."}
-                    </p>
-                  </div>
-
-                  <div className="status-pill">{status?.status ?? "running"}</div>
+          <section className="control-room">
+            <div className="job-command">
+              <div className="job-command-copy">
+                <button className="text-button" type="button" onClick={goHome}>
+                  {copy.job.back}
+                </button>
+                <p className="microcopy">{copy.job.room}</p>
+                <h1>{jobInfo?.topic ?? copy.job.loadingTitle}</h1>
+                <p>{jobInfo?.goal ?? copy.job.loadingGoal}</p>
+                <div className="focus-rail">
+                  {focusPoints.map((point) => (
+                    <span key={point} className="focus-chip">
+                      {point}
+                    </span>
+                  ))}
                 </div>
-
-                <dl className="mt-8 grid gap-5 lg:grid-cols-2">
-                  <div className="detail-card">
-                    <dt>Job ID</dt>
-                    <dd>{route.jobId}</dd>
+                {canResumeCurrentJob ? (
+                  <div className="resume-console" role="status">
+                    <div>
+                      <strong>{copy.job.resumeTitle}</strong>
+                      <span>{copy.job.resumeHint(currentStageCopy.label ?? status?.current_stage ?? copy.unknownStage)}</span>
+                    </div>
+                    <button
+                      className="primary-command resume-command"
+                      type="button"
+                      onClick={() => activeRouteJobId && void handleResumeJob(activeRouteJobId, `/jobs/${activeRouteJobId}`)}
+                      disabled={activeRouteJobId === null || resumingJobId === activeRouteJobId}
+                    >
+                      {resumingJobId === activeRouteJobId ? copy.job.resuming : copy.job.resume}
+                    </button>
                   </div>
-                  <div className="detail-card">
-                    <dt>Current stage</dt>
-                    <dd>{status?.current_stage_label ?? "Loading workflow status..."}</dd>
+                ) : null}
+                {resumeError && route.kind === "job" ? (
+                  <div className="soft-alert" role="alert">
+                    {resumeError}
                   </div>
-                  <div className="detail-card">
-                    <dt>Sources</dt>
-                    <dd>{sourceCount}</dd>
-                  </div>
-                  <div className="detail-card">
-                    <dt>Readable sources</dt>
-                    <dd>{status?.fetched_source_count ?? jobInfo?.fetchedSourceCount ?? 0}</dd>
-                  </div>
-                  <div className="detail-card lg:col-span-2">
-                    <dt>Focus points</dt>
-                    <dd className="mt-3 flex flex-wrap gap-2">
-                      {focusPoints.map((point) => (
-                        <span key={point} className="chip chip-inline">
-                          {point}
-                        </span>
-                      ))}
-                    </dd>
-                  </div>
-                </dl>
-
-                <div className="mt-6 flex flex-wrap gap-3">
-                  <button className="ui-button" type="button" onClick={goHome}>
-                    Back to intake
-                  </button>
-                  <a
-                    className="ui-button ui-button-secondary"
-                    href={status?.status_url ?? jobInfo?.statusUrl ?? "#"}
-                    target="_blank"
-                    rel="noreferrer"
-                  >
-                    Open status API
-                  </a>
-                  <a
-                    className="ui-button ui-button-secondary"
-                    href={status?.api_url ?? jobInfo?.apiUrl ?? "#"}
-                    target="_blank"
-                    rel="noreferrer"
-                  >
-                    Open job API
-                  </a>
-                </div>
+                ) : null}
               </div>
 
-              <div className="glass-panel p-6">
-                <p className="eyebrow">Saved draft</p>
-                <div className="mt-4 grid gap-4 text-sm leading-6 text-muted">
-                  <p>
-                    <span className="font-semibold text-text">Topic:</span> {jobInfo?.topic ?? "Unknown"}
-                  </p>
-                  <p>
-                    <span className="font-semibold text-text">Goal:</span> {jobInfo?.goal ?? "Unknown"}
-                  </p>
-                  <p>
-                    <span className="font-semibold text-text">Created:</span>{" "}
-                    {jobInfo?.createdAt ? new Date(jobInfo.createdAt).toLocaleString() : "Unknown"}
-                  </p>
-                  <p>
-                    <span className="font-semibold text-text">Query plan:</span>{" "}
-                    {status?.queries.length ?? jobInfo?.queryPlan?.length ?? 0}
-                  </p>
-                  <p>
-                    <span className="font-semibold text-text">Failed sources:</span>{" "}
-                    {status?.failed_source_count ?? jobInfo?.failedSourceCount ?? 0}
-                  </p>
-                  <p>
-                    <span className="font-semibold text-text">Last error:</span>{" "}
-                    {status?.error_message ?? jobInfo?.report?.summary ?? "None"}
-                  </p>
-                  <p>
-                    <span className="font-semibold text-text">Report:</span> {reportStatus}
-                  </p>
+              <div className="progress-dial" style={progressDialStyle} aria-label={copy.job.progressAria(progress)}>
+                <div>
+                  <strong>{progress}</strong>
+                  <span>%</span>
                 </div>
+                <em>{getStatusLabel(status?.status ?? jobInfo?.status, outputLanguage)}</em>
               </div>
-
-              <ResearchReport
-                jobId={route.kind === "job" ? route.jobId : null}
-                report={reportSnapshot}
-                loading={reportLoading}
-                error={reportError}
-              />
             </div>
 
-            <div className="space-y-6">
-              <WorkflowTimeline
-                status={status}
-                loading={!status && route.kind === "job"}
-                error={statusError}
-                trace={trace}
-                traceError={traceError}
-              />
-              <div className="glass-panel p-6">
-                <p className="eyebrow">Current slice</p>
-                <p className="mt-3 text-sm leading-6 text-muted">
-                  The backend now runs query planning, search, fetch/clean, drafting, citation mapping, a dedicated
-                  report retrieval endpoint, and Markdown export. SSE streaming is live, with polling preserved as fallback.
-                  Provider failures now surface with actionable drafting hints instead of raw upstream noise.
-                </p>
+            <dl className="telemetry-strip">
+              <div>
+                <dt>{copy.job.currentStage}</dt>
+                <dd>{currentStageCopy.label ?? copy.job.syncing}</dd>
               </div>
+              <div>
+                <dt>{copy.job.evidenceSources}</dt>
+                <dd>{sourceCount}</dd>
+              </div>
+              <div>
+                <dt>{copy.job.readableSources}</dt>
+                <dd>{readableSourceCount}</dd>
+              </div>
+              <div>
+                <dt>{copy.job.queries}</dt>
+                <dd>{queryCount}</dd>
+              </div>
+            </dl>
+
+            <div className="workspace-grid">
+              <div className="workspace-main">
+                <WorkflowTimeline
+                  language={outputLanguage}
+                  status={status}
+                  loading={!status && route.kind === "job"}
+                  error={statusError}
+                  trace={trace}
+                  traceError={traceError}
+                />
+                <ResearchReport
+                  language={outputLanguage}
+                  jobId={route.kind === "job" ? route.jobId : null}
+                  report={reportSnapshot}
+                  loading={reportLoading}
+                  error={reportError}
+                />
+              </div>
+
+              <aside className="workspace-side">
+                <section className="side-panel role-panel">
+                  <p className="panel-kicker">{copy.job.activeRole}</p>
+                  <h2>{activeRoleLabel}</h2>
+                  <p>{status?.decision_summary ?? copy.job.roleDecisionFallback}</p>
+                  <div className="role-grid">
+                    <span>{copy.workflow.plan} v{status?.plan_version ?? 1}</span>
+                    <span>{copy.workflow.review} {status?.review_iteration ?? 0}</span>
+                    <span>{status?.last_review_outcome ?? copy.job.notReviewed}</span>
+                  </div>
+                </section>
+
+                <section className="side-panel snapshot-panel">
+                  <p className="panel-kicker">{copy.job.snapshot}</p>
+                  <dl>
+                    <div>
+                      <dt>{copy.job.jobId}</dt>
+                      <dd>{route.jobId}</dd>
+                    </div>
+                    <div>
+                      <dt>{copy.job.createdAt}</dt>
+                      <dd>{formatDateTime(jobInfo?.createdAt, outputLanguage)}</dd>
+                    </div>
+                    <div>
+                      <dt>{copy.job.failedSources}</dt>
+                      <dd>{failedSourceCount}</dd>
+                    </div>
+                    <div>
+                      <dt>{copy.job.reportStatus}</dt>
+                      <dd>{getStatusLabel(reportStatus, outputLanguage)}</dd>
+                    </div>
+                    <div>
+                      <dt>{copy.job.outputLanguage}</dt>
+                      <dd>{getLanguageName(currentOutputLanguage, outputLanguage)}</dd>
+                    </div>
+                  </dl>
+                </section>
+
+                {(status?.status_url ?? jobInfo?.statusUrl ?? status?.api_url ?? jobInfo?.apiUrl) ? (
+                  <section className="side-panel dev-panel">
+                    <p className="panel-kicker">{copy.job.developer}</p>
+                    <div className="dev-link-list">
+                      {(status?.status_url ?? jobInfo?.statusUrl) ? (
+                        <a href={status?.status_url ?? jobInfo?.statusUrl} target="_blank" rel="noreferrer">
+                          Status API
+                        </a>
+                      ) : null}
+                      {(status?.api_url ?? jobInfo?.apiUrl) ? (
+                        <a href={status?.api_url ?? jobInfo?.apiUrl} target="_blank" rel="noreferrer">
+                          Job API
+                        </a>
+                      ) : null}
+                    </div>
+                  </section>
+                ) : null}
+              </aside>
             </div>
           </section>
         )}

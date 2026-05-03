@@ -5,6 +5,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.config import Settings, get_settings
 from app.db import init_db
+from app.routes.api_auth import router as api_auth_router
 from app.routes.api_jobs import router as api_jobs_router
 
 
@@ -29,6 +30,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         allow_methods=["*"],
         allow_headers=["*"],
     )
+    app.include_router(api_auth_router, prefix="/api")
     app.include_router(api_jobs_router, prefix="/api")
     return app
 

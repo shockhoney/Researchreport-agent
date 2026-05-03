@@ -3,7 +3,7 @@
 ## Project Context
 - **App:** Research Worker
 - **One-line description:** A source-grounded research assistant that turns a topic, goal, and focus points into a structured report with visible citations.
-- **Current repository state:** The React + FastAPI MVP is live. The codebase now runs a graph-controlled multi-role research workflow with Planner / Researcher / Writer / Reviewer roles, Tavily search, page fetch/clean, review-aware report drafting, evidence-item citation mapping, trace retrieval, Markdown export, SSE-first progress streaming with polling fallback, Chroma-backed evidence memory, and optional Redis-backed status snapshot caching. Provider failures now surface with actionable drafting errors. The next major slice is deeper runtime hardening plus deciding how far memory/retrieval should shape drafting and review.
+- **Current repository state:** The React + FastAPI MVP is live. The codebase now runs a graph-controlled multi-role research workflow with Planner / Researcher / Writer / Reviewer roles, Tavily search, page fetch/clean, review-aware report drafting, evidence-item citation mapping, trace retrieval, Markdown export, SSE-first progress streaming with polling fallback, Chroma-backed evidence memory, optional Redis-backed status snapshot caching, and first-pass account login with user-scoped jobs. Provider failures now surface with actionable drafting errors. The next major slice is deeper runtime hardening plus deciding how far memory/retrieval should shape drafting and review.
 - **Primary source documents:** `docs/PRD-领域调研报告打工人-MVP.md` and `docs/TechDesign-领域调研报告打工人-MVP.md`
 - **User level assumption:** Intermediate learner. AI implements by default; the user sets direction and validates outcomes.
 - **Primary tool in this workspace:** VS Code + Codex plugin
@@ -19,7 +19,6 @@ Ship a demoable web MVP by `2026-04-15`. The user provides a topic, goal, and fo
 5. Report viewing and export
 
 ## Not In MVP
-- Auth or accounts
 - Multi-report management
 - Collaboration
 - Open-ended multi-agent swarm orchestration
@@ -99,7 +98,12 @@ Work in this order unless the user changes priorities.
 - `GET /api/jobs/{job_id}/trace`
 - `GET /api/jobs/{job_id}/report`
 - `GET /api/jobs/{job_id}/report.md`
+- `POST /api/auth/register`
+- `POST /api/auth/login`
+- `POST /api/auth/logout`
+- `GET /api/auth/me`
 - Graph-controlled Planner / Researcher / Writer / Reviewer execution with a bounded review -> replan loop
+- SQLite-backed `User` and `AuthSession` records with HttpOnly cookie sessions and user-scoped job routes
 - Chroma-backed evidence chunk indexing after evidence approval, and section-level retrieval during drafting
 - Optional Redis-backed status snapshot caching with graceful fallback to SQLite-backed state rebuilding
 - React job detail view with workflow timeline, live SSE status updates, compact agent trace, report rendering, evidence-item citation traceability, actionable provider failure surfacing, and Markdown download

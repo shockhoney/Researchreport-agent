@@ -1,6 +1,9 @@
+import { UI_COPY } from "../lib/i18n";
+import type { OutputLanguage } from "../lib/types";
 import type { ResearchFormState } from "../lib/types";
 
 interface Props {
+  language: OutputLanguage;
   value: ResearchFormState;
   isSubmitting: boolean;
   error: string | null;
@@ -8,64 +11,63 @@ interface Props {
   onSubmit: () => void;
 }
 
-export function ResearchForm({ value, isSubmitting, error, onChange, onSubmit }: Props) {
+export function ResearchForm({ language, value, isSubmitting, error, onChange, onSubmit }: Props) {
+  const copy = UI_COPY[language].form;
+
   return (
     <form
-      className="space-y-5"
+      className="research-form"
       onSubmit={(event) => {
         event.preventDefault();
         onSubmit();
       }}
     >
-      <label className="block space-y-2">
-        <span className="text-sm font-semibold text-accent-soft">调研主题 Topic</span>
+      <label className="field-block">
+        <span>{copy.topic}</span>
         <input
-          className="ui-input"
           name="topic"
           type="text"
           value={value.topic}
           onChange={(event) => onChange({ ...value, topic: event.target.value })}
-          placeholder="例如：AI 面试辅助工具市场"
+          placeholder={copy.topicPlaceholder}
           autoComplete="off"
           required
         />
       </label>
 
-      <label className="block space-y-2">
-        <span className="text-sm font-semibold text-accent-soft">调研目标 Goal</span>
+      <label className="field-block">
+        <span>{copy.goal}</span>
         <textarea
-          className="ui-textarea"
           name="goal"
           value={value.goal}
           onChange={(event) => onChange({ ...value, goal: event.target.value })}
-          placeholder="例如：梳理市场、核心玩家、商业模式和求职机会"
-          rows={5}
+          placeholder={copy.goalPlaceholder}
+          rows={4}
           required
         />
       </label>
 
-      <label className="block space-y-2">
-        <span className="text-sm font-semibold text-accent-soft">重点问题 Focus points</span>
+      <label className="field-block">
+        <span>{copy.focusPoints}</span>
         <textarea
-          className="ui-textarea"
           name="focus_points"
           value={value.focusPointsText}
           onChange={(event) => onChange({ ...value, focusPointsText: event.target.value })}
-          placeholder={"One question per line\n市场规模\n主要竞品\n用户痛点\n商业化路径"}
-          rows={7}
+          placeholder={copy.focusPlaceholder}
+          rows={6}
           required
         />
-        <p className="text-sm text-muted">每行一个问题，后续会拆成检索和写作节点。</p>
       </label>
 
       {error ? (
-        <div className="rounded-2xl border border-rose-400/20 bg-rose-500/10 px-4 py-3 text-sm text-rose-200">
+        <div className="form-alert" role="alert">
           {error}
         </div>
       ) : null}
 
-      <button className="ui-button" type="submit" disabled={isSubmitting}>
-        {isSubmitting ? "Creating job..." : "Create research job"}
+      <button className="primary-command" type="submit" disabled={isSubmitting}>
+        <span>{isSubmitting ? copy.submitting : copy.submit}</span>
+        <span aria-hidden="true">-&gt;</span>
       </button>
     </form>
   );

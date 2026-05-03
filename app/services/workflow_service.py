@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import threading
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
@@ -13,6 +14,7 @@ from app.db import session_scope
 from app.graph.builder import build_research_workflow_blueprint
 from app.graph.runtime import AgentWorkflowRuntime
 from app.graph.state import FINAL_STAGE_KEY, RESEARCH_WORKFLOW_STAGES, STAGE_BY_KEY, ResearchGraphState
+from app.graph.workflow_text import get_role_label, get_stage_copy
 from app.models.job import Job, JobStatus
 from app.models.report import Report
 from app.models.source import Source, SourceStatus
@@ -22,11 +24,13 @@ from app.schemas.job import ReportSummaryRead, SourcePreviewRead
 from app.schemas.trace import AgentTraceEntryRead
 from app.schemas.workflow import JobStatusResponse, WorkflowStepRead
 from app.services.evidence_memory_service import EvidenceMemoryService
+from app.services.language_service import OutputLanguage, normalize_output_language
 from app.services.page_fetch_service import PageFetchService
 from app.services.report_service import ReportService
 from app.services.research_planning_service import ResearchPlanningService
 from app.services.status_cache_service import StatusCacheService
-from app.services.tavily_service import TavilySearchService
+from app.services.template_service import TemplateService
+from app.services.tavily_service import TavilySearchConfigurationError, TavilySearchRequestError, TavilySearchService
 
 
 class WorkflowService:
@@ -43,11 +47,14 @@ class WorkflowService:
         self.provider_config = build_provider_config(settings)
         self.runtime = AgentWorkflowRuntime(self)
 
-    def bootstrap_research_workflow(self, job: Job) -> Job:
+    def bootstrap_research_workflow(self, job: Job, *, output_language: object = None) -> Job:
         initial_stage = RESEARCH_WORKFLOW_STAGES[0]
+        language = normalize_output_language(output_language)
+        _label, _description, initial_role_label = get_stage_copy(initial_stage, language)
         payload = self._workflow_payload(job)
         payload.update(
             {
+                "output_language": language,
                 "notes": list(self.blueprint.notes),
                 "normalized_topic": "",
                 "normalized_goal": "",
@@ -68,9 +75,17 @@ class WorkflowService:
                 "evidence_retrieval": None,
                 "runtime_cache": None,
                 "active_role": initial_stage.active_role,
-                "active_role_label": initial_stage.active_role_label,
-                "decision_summary": "PlannerAgent will normalize the intake into a structured job context.",
-                "pending_action": "Normalize the intake and prepare the first research plan.",
+                "active_role_label": initial_role_label,
+                "decision_summary": (
+                    "Planner Agent 会把输入整理成结构化调研上下文。"
+                    if language == "zh"
+                    else "PlannerAgent will normalize the intake into a structured job context."
+                ),
+                "pending_action": (
+                    "规范化输入，并准备第一版调研计划。"
+                    if language == "zh"
+                    else "Normalize the intake and prepare the first research plan."
+                ),
                 "last_review_outcome": None,
                 "review_summary": None,
                 "coverage_gaps": [],
@@ -89,26 +104,26 @@ class WorkflowService:
         self.build_agent_graph_state(job, publish_runtime_event=True)
         return job
 
-    def launch_job(self, job_id: str) -> None:
+    def launch_job(self, job_id: str, *, resume: bool = False) -> None:
         owner_token = f"run-{uuid4()}"
         if self.settings.workflow_run_mode == "inline":
-            self.run_job(job_id, owner_token=owner_token)
+            self.run_job(job_id, owner_token=owner_token, resume=resume)
             return
 
         worker = threading.Thread(
             target=self.run_job_in_new_session,
-            args=(job_id, self.settings, owner_token),
+            args=(job_id, self.settings, owner_token, resume),
             daemon=True,
             name=f"research-job-{job_id[:8]}",
         )
         worker.start()
 
     @classmethod
-    def run_job_in_new_session(cls, job_id: str, settings: Settings, owner_token: str) -> None:
+    def run_job_in_new_session(cls, job_id: str, settings: Settings, owner_token: str, resume: bool = False) -> None:
         with session_scope(settings) as session:
-            cls(session=session, settings=settings).run_job(job_id, owner_token=owner_token)
+            cls(session=session, settings=settings).run_job(job_id, owner_token=owner_token, resume=resume)
 
-    def run_job(self, job_id: str, *, owner_token: str) -> None:
+    def run_job(self, job_id: str, *, owner_token: str, resume: bool = False) -> None:
         job = self.session.get(Job, job_id)
         if job is None or self._is_completed_status(job.status):
             return
@@ -116,7 +131,11 @@ class WorkflowService:
             return
 
         try:
-            self.runtime.run(self.build_agent_graph_state(job))
+            state = self.build_agent_graph_state(job)
+            if resume:
+                self.runtime.resume(state)
+            else:
+                self.runtime.run(state)
         except Exception as exc:
             failed_job = self.require_job(job_id)
             self._transition_job(
@@ -124,16 +143,60 @@ class WorkflowService:
                 current_stage=failed_job.current_stage or RESEARCH_WORKFLOW_STAGES[0].key,
                 progress_percent=failed_job.progress_percent or RESEARCH_WORKFLOW_STAGES[0].progress_percent,
                 status=JobStatus.FAILED.value,
-                error_message=self._build_error_message(exc),
+                error_message=self._build_error_message(exc, failed_job),
             )
+            language = self.get_output_language(failed_job)
             self.update_workflow_payload(
                 failed_job,
-                decision_summary=f"Workflow failed during {failed_job.current_stage}.",
-                pending_action="Review the error message, fix the configuration or runtime issue, and retry.",
+                decision_summary=(
+                    f"工作流在 {failed_job.current_stage} 阶段失败。"
+                    if language == "zh"
+                    else f"Workflow failed during {failed_job.current_stage}."
+                ),
+                pending_action=(
+                    "查看错误信息，修复配置或运行时问题后再重试。"
+                    if language == "zh"
+                    else "Review the error message, fix the configuration or runtime issue, and retry."
+                ),
             )
             self.build_agent_graph_state(failed_job, publish_runtime_event=True)
         finally:
             self.status_cache_service.release_run_lock(job_id, owner_token)
+
+    def resume_job(self, job: Job) -> Job:
+        language = self.get_output_language(job)
+        self._transition_job(
+            job,
+            current_stage=job.current_stage or RESEARCH_WORKFLOW_STAGES[0].key,
+            progress_percent=job.progress_percent or STAGE_BY_KEY.get(job.current_stage, RESEARCH_WORKFLOW_STAGES[0]).progress_percent,
+            status=JobStatus.RUNNING.value,
+            error_message=None,
+        )
+        self.update_workflow_payload(
+            job,
+            decision_summary=(
+                f"正在从 {job.current_stage} 阶段继续执行。"
+                if language == "zh"
+                else f"Resuming execution from the {job.current_stage} stage."
+            ),
+            pending_action=(
+                "复用已保存的调研计划、证据和报告草稿，只重跑中断阶段及其后续步骤。"
+                if language == "zh"
+                else "Reusing saved plan, evidence, and report draft state; rerunning only the interrupted stage and later steps."
+            ),
+        )
+        self.build_agent_graph_state(job, publish_runtime_event=True)
+        self.launch_job(job.id, resume=True)
+        if self.settings.workflow_run_mode == "inline":
+            self.session.refresh(job)
+        return job
+
+    def can_resume_job(self, job: Job) -> tuple[bool, str | None]:
+        if self._is_completed_status(job.status):
+            return False, "completed"
+        if job.status == JobStatus.RUNNING.value and not self._is_stale_running_job(job):
+            return False, "running"
+        return True, None
 
     def get_status_response(self, job: Job) -> JobStatusResponse:
         self.session.refresh(job)
@@ -152,12 +215,17 @@ class WorkflowService:
         )
         failed_count = sum(1 for source in all_sources if source.status == SourceStatus.FAILED.value)
         stage = STAGE_BY_KEY.get(job.current_stage, RESEARCH_WORKFLOW_STAGES[0])
+        language = self.get_output_language(job)
+        active_role = str(payload.get("active_role") or stage.active_role)
+        _stage_label, _stage_description, stage_role_label = get_stage_copy(stage, language)
+        active_role_label = get_role_label(active_role, language) or stage_role_label
 
         snapshot = ResearchGraphState(
             job_id=job.id,
             topic=job.topic,
             goal=job.goal,
             focus_points=list(job.focus_points or []),
+            output_language=language,
             normalized_topic=str(payload.get("normalized_topic") or ""),
             normalized_goal=str(payload.get("normalized_goal") or ""),
             normalized_focus_points=[str(item) for item in payload.get("normalized_focus_points", [])],
@@ -165,8 +233,8 @@ class WorkflowService:
             current_stage=job.current_stage,
             progress_percent=job.progress_percent,
             error_message=job.error_message,
-            active_role=str(payload.get("active_role") or stage.active_role),
-            active_role_label=str(payload.get("active_role_label") or stage.active_role_label),
+            active_role=active_role,
+            active_role_label=active_role_label,
             plan_version=int(payload.get("plan_version", 0) or 0),
             review_iteration=int(payload.get("review_iteration", 0) or 0),
             decision_summary=self._optional_string(payload.get("decision_summary")),
@@ -290,6 +358,27 @@ class WorkflowService:
     def get_workflow_payload(self, job: Job) -> dict[str, Any]:
         return self._workflow_payload(job)
 
+    def get_output_language(self, job: Job) -> OutputLanguage:
+        payload = self._workflow_payload(job)
+        return normalize_output_language(payload.get("output_language"))
+
+    def get_template_requirements(self, job: Job) -> str | None:
+        payload = self._workflow_payload(job)
+        cached_requirements = self._optional_string(payload.get("template_requirements"))
+        if cached_requirements:
+            return cached_requirements
+        if not job.template_type or not job.template_storage_path:
+            return None
+
+        requirements = TemplateService(self.settings).extract_template_requirements(
+            filename=job.template_filename,
+            template_type=job.template_type,
+            path=Path(job.template_storage_path),
+        )
+        if requirements:
+            self.update_workflow_payload(job, template_requirements=requirements)
+        return requirements
+
     def build_trace_response(self, job: Job) -> list[AgentTraceEntryRead]:
         payload = self._workflow_payload(job)
         return [
@@ -348,12 +437,30 @@ class WorkflowService:
         self.session.refresh(job)
         return job
 
-    def _build_error_message(self, exc: Exception) -> str:
+    def _build_error_message(self, exc: Exception, job: Job | None = None) -> str:
+        language = self.get_output_language(job) if job is not None else normalize_output_language(None)
+        if language == "zh":
+            if isinstance(exc, TavilySearchConfigurationError):
+                return "Tavily 搜索尚未配置。请先设置 RAG_APP_TAVILY_API_KEY，再启动真实检索任务。"
+            if isinstance(exc, TavilySearchRequestError):
+                return str(exc).replace("Tavily search failed with status", "Tavily 搜索失败，状态码")
+            if isinstance(exc, LLMProviderRequestError):
+                provider = self.provider_config.provider.replace("_", " ")
+                model = self.provider_config.model_name or "未知模型"
+                detail = str(exc).strip()
+                hint = self._build_provider_error_hint(detail, language)
+                return (
+                    f'使用 provider "{provider}" 和模型 "{model}" 撰写报告章节失败。'
+                    f"{detail} {hint}"
+                ).strip()
+
+            return str(exc)
+
         if isinstance(exc, LLMProviderRequestError):
             provider = self.provider_config.provider.replace("_", " ")
             model = self.provider_config.model_name or "unknown model"
             detail = str(exc).strip()
-            hint = self._build_provider_error_hint(detail)
+            hint = self._build_provider_error_hint(detail, language)
             return (
                 f'Draft report sections failed for provider "{provider}" using model "{model}". '
                 f"{detail} {hint}"
@@ -362,8 +469,26 @@ class WorkflowService:
         return str(exc)
 
     @staticmethod
-    def _build_provider_error_hint(detail: str) -> str:
+    def _build_provider_error_hint(detail: str, output_language: object = None) -> str:
+        language = normalize_output_language(output_language)
         lowered = detail.lower()
+        if language == "zh":
+            if "non-json response" in lowered:
+                return "请检查 RAG_APP_LLM_BASE_URL，并确认上游端点兼容 OpenAI 格式。"
+            if "401" in lowered or "invalid_api_key" in lowered or "api-key" in lowered:
+                return "请检查 RAG_APP_LLM_API_KEY。"
+            if "model_not_found" in lowered or "no available channel" in lowered:
+                return "请检查 RAG_APP_LLM_MODEL_NAME 以及上游模型/通道是否可用。"
+            if "403" in lowered:
+                return "请检查 provider 权限和 token scope。"
+            if "404" in lowered:
+                return "请检查 RAG_APP_LLM_BASE_URL 和 provider 路由兼容性。"
+            if "429" in lowered:
+                return "provider 正在限流，请稍后重试或降低请求负载。"
+            if "500" in lowered or "502" in lowered or "503" in lowered or "504" in lowered:
+                return "provider 当前不可用，请稍后重试或切换 provider。"
+            return "请检查 provider base URL、API key、模型名和上游服务可用性。"
+
         if "non-json response" in lowered:
             return "Check RAG_APP_LLM_BASE_URL and confirm the upstream endpoint is OpenAI-compatible."
         if "401" in lowered or "invalid_api_key" in lowered or "api-key" in lowered:
@@ -385,6 +510,7 @@ class WorkflowService:
         job: Job,
         stage_index: int,
         trace: list[dict[str, Any]],
+        output_language: object,
     ) -> list[WorkflowStepRead]:
         snapshots: list[WorkflowStepRead] = []
         terminal_success = self._is_completed_status(job.status)
@@ -394,6 +520,7 @@ class WorkflowService:
             if isinstance(item, dict) and str(item.get("stage") or "").strip()
         }
         for index, stage in enumerate(RESEARCH_WORKFLOW_STAGES):
+            label, description, _role_label = get_stage_copy(stage, output_language)
             if job.status == JobStatus.FAILED.value and index == stage_index:
                 state = "failed"
             elif index == stage_index:
@@ -406,8 +533,8 @@ class WorkflowService:
             snapshots.append(
                 WorkflowStepRead(
                     key=stage.key,
-                    label=stage.label,
-                    description=stage.description,
+                    label=label,
+                    description=description,
                     progress_percent=stage.progress_percent,
                     state=state,
                 )
@@ -456,12 +583,15 @@ class WorkflowService:
     ) -> JobStatusResponse:
         stage_index = self._resolve_stage_index(job.current_stage)
         stage = STAGE_BY_KEY.get(job.current_stage, RESEARCH_WORKFLOW_STAGES[0])
+        output_language = normalize_output_language(snapshot.get("output_language") or self.get_output_language(job))
+        stage_label, stage_description, _role_label = get_stage_copy(stage, output_language)
         return JobStatusResponse(
             job_id=job.id,
             status=job.status,
             current_stage=job.current_stage,
-            current_stage_label=stage.label,
-            current_stage_description=stage.description,
+            output_language=output_language,
+            current_stage_label=stage_label,
+            current_stage_description=stage_description,
             current_stage_order=stage_index + 1,
             total_stages=len(RESEARCH_WORKFLOW_STAGES),
             progress_percent=job.progress_percent,
@@ -479,7 +609,7 @@ class WorkflowService:
             failed_source_count=snapshot.get("failed_source_count", 0),
             sources=snapshot.get("source_preview", []),
             report=snapshot.get("report"),
-            steps=self._build_step_snapshots(job, stage_index, snapshot.get("agent_trace", [])),
+            steps=self._build_step_snapshots(job, stage_index, snapshot.get("agent_trace", []), output_language),
         )
 
     @staticmethod
@@ -523,6 +653,17 @@ class WorkflowService:
             JobStatus.SUCCEEDED.value,
             JobStatus.COMPLETED_WITH_WARNINGS.value,
         }
+
+    def _is_stale_running_job(self, job: Job) -> bool:
+        if job.status != JobStatus.RUNNING.value:
+            return False
+        if job.updated_at is None:
+            return True
+        updated_at = job.updated_at
+        if updated_at.tzinfo is None:
+            updated_at = updated_at.replace(tzinfo=timezone.utc)
+        elapsed = datetime.now(timezone.utc) - updated_at
+        return elapsed.total_seconds() >= max(1, self.settings.workflow_resume_stale_after_seconds)
 
     @staticmethod
     def _optional_string(value: Any) -> str | None:

@@ -1,6 +1,7 @@
-import type { SavedJobDraft } from "./types";
+import type { OutputLanguage, SavedJobDraft } from "./types";
 
 const STORAGE_KEY = "research-worker.jobs";
+const LANGUAGE_KEY = "research-worker.language";
 
 function readAll(): Record<string, SavedJobDraft> {
   if (typeof window === "undefined") {
@@ -44,4 +45,23 @@ export function removeJobDraft(jobId: string): void {
   }
   delete current[jobId];
   writeAll(current);
+}
+
+export function clearJobDrafts(): void {
+  if (typeof window === "undefined") {
+    return;
+  }
+  window.localStorage.removeItem(STORAGE_KEY);
+}
+
+export function loadOutputLanguage(): OutputLanguage {
+  if (typeof window === "undefined") {
+    return "zh";
+  }
+
+  return window.localStorage.getItem(LANGUAGE_KEY) === "en" ? "en" : "zh";
+}
+
+export function saveOutputLanguage(language: OutputLanguage): void {
+  window.localStorage.setItem(LANGUAGE_KEY, language);
 }

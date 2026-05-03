@@ -21,6 +21,9 @@ def build_provider_config(settings: Settings) -> LLMProviderConfig:
         base_url=base_url,
         api_key=settings.llm_api_key.strip(),
         model_name=settings.llm_model_name.strip(),
+        request_timeout_seconds=max(1.0, float(settings.llm_request_timeout_seconds)),
+        request_max_retries=max(0, int(settings.llm_request_max_retries)),
+        request_retry_backoff_seconds=max(0.0, float(settings.llm_request_retry_backoff_seconds)),
     )
 
 

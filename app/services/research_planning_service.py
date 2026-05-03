@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from app.services.language_service import normalize_output_language
+
 
 @dataclass(frozen=True)
 class ResearchPlan:
@@ -12,15 +14,22 @@ class ResearchPlan:
 
 
 class ResearchPlanningService:
-    def build_plan(self, *, topic: str, goal: str, focus_points: list[str]) -> ResearchPlan:
+    def build_plan(self, *, topic: str, goal: str, focus_points: list[str], output_language: object = None) -> ResearchPlan:
+        language = normalize_output_language(output_language)
         normalized_topic = self._normalize_text(topic)
         normalized_goal = self._normalize_text(goal)
         normalized_focus_points = [self._normalize_text(item) for item in focus_points if item.strip()]
 
-        query_candidates = [
-            f"{normalized_topic} market overview",
-            f"{normalized_topic} industry trends",
-        ]
+        if language == "zh":
+            query_candidates = [
+                f"{normalized_topic} 市场概览",
+                f"{normalized_topic} 行业趋势",
+            ]
+        else:
+            query_candidates = [
+                f"{normalized_topic} market overview",
+                f"{normalized_topic} industry trends",
+            ]
 
         for point in normalized_focus_points[:3]:
             query_candidates.append(f"{normalized_topic} {point}")

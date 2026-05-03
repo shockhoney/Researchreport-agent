@@ -1,9 +1,11 @@
-import type { ReactNode } from "react";
-import type { JobReportResponse, ReportEvidenceItem, ReportSnapshot } from "../lib/types";
-import { getJobReportDownloadUrl } from "../lib/api";
+import { useState, type ReactNode } from "react";
+import { downloadJobReportDocxWithTemplate, getJobReportDocxDownloadUrl, getJobReportDownloadUrl } from "../lib/api";
+import { UI_COPY, getStatusLabel } from "../lib/i18n";
+import type { JobReportResponse, OutputLanguage, ReportEvidenceItem, ReportSnapshot } from "../lib/types";
 import { PresentationExportPanel } from "./PresentationExportPanel";
 
 interface Props {
+  language: OutputLanguage;
   jobId: string | null;
   report: ReportSnapshot | null;
   loading: boolean;
@@ -22,6 +24,10 @@ type CitationEntryWithLegacyFields = JobReportResponse["citation_map"][number] &
   source_urls?: string[];
   source_titles?: string[];
 };
+
+type ReportTab = "preview" | "citations" | "export";
+const MAX_TEMPLATE_BYTES = 5 * 1024 * 1024;
+const ALLOWED_TEMPLATE_EXTENSIONS = [".docx", ".md", ".txt"];
 
 function isFullReport(report: ReportSnapshot | null): report is JobReportResponse {
   return Boolean(report && "markdown_content" in report);
@@ -145,32 +151,23 @@ function renderMarkdown(markdown: string): ReactNode[] {
   const blocks = parseMarkdown(markdown);
   return blocks.map((block, index) => {
     if (block.type === "heading") {
-      const className = block.level === 1 ? "text-2xl font-semibold text-text" : block.level === 2 ? "text-xl font-semibold text-text" : "text-lg font-semibold text-text";
-      const marginClass = index > 0 ? "mt-6" : "";
       const Tag: "h1" | "h2" | "h3" = block.level === 1 ? "h1" : block.level === 2 ? "h2" : "h3";
       return (
-        <Tag key={`${block.type}-${index}`} className={`${className} ${marginClass}`.trim()}>
+        <Tag key={`${block.type}-${index}`} className={`markdown-heading markdown-h${block.level}`}>
           {block.text}
         </Tag>
       );
     }
 
     if (block.type === "paragraph") {
-      return (
-        <p key={`${block.type}-${index}`} className="text-sm leading-7 text-muted">
-          {block.text}
-        </p>
-      );
+      return <p key={`${block.type}-${index}`}>{block.text}</p>;
     }
 
     if (block.type === "unordered-list") {
       return (
-        <ul key={`${block.type}-${index}`} className="space-y-2 text-sm leading-7 text-muted">
+        <ul key={`${block.type}-${index}`}>
           {block.items.map((item, itemIndex) => (
-            <li key={`${index}-${itemIndex}`} className="flex gap-3">
-              <span className="mt-2 h-1.5 w-1.5 shrink-0 rounded-full bg-accent" />
-              <span>{item}</span>
-            </li>
+            <li key={`${index}-${itemIndex}`}>{item}</li>
           ))}
         </ul>
       );
@@ -178,204 +175,328 @@ function renderMarkdown(markdown: string): ReactNode[] {
 
     if (block.type === "ordered-list") {
       return (
-        <ol key={`${block.type}-${index}`} className="space-y-2 text-sm leading-7 text-muted">
+        <ol key={`${block.type}-${index}`}>
           {block.items.map((item, itemIndex) => (
-            <li key={`${index}-${itemIndex}`} className="flex gap-3">
-              <span className="font-semibold text-accent-soft">{itemIndex + 1}.</span>
-              <span>{item}</span>
-            </li>
+            <li key={`${index}-${itemIndex}`}>{item}</li>
           ))}
         </ol>
       );
     }
 
     return (
-      <pre
-        key={`${block.type}-${index}`}
-        className="overflow-x-auto rounded-2xl border border-line bg-black/20 p-4 text-xs leading-6 text-accent-soft"
-      >
+      <pre key={`${block.type}-${index}`}>
         <code>{block.text}</code>
       </pre>
     );
   });
 }
 
-export function ResearchReport({ jobId, report, loading, error }: Props) {
+function downloadBlob(blob: Blob, filename: string): void {
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement("a");
+  anchor.href = url;
+  anchor.download = filename;
+  anchor.rel = "noreferrer";
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+export function ResearchReport({ language, jobId, report, loading, error }: Props) {
+  const [activeTab, setActiveTab] = useState<ReportTab>("preview");
+  const [wordTemplateFile, setWordTemplateFile] = useState<File | null>(null);
+  const [isWordExporting, setIsWordExporting] = useState(false);
+  const [wordExportError, setWordExportError] = useState<string | null>(null);
+  const copy = UI_COPY[language].report;
   const fullReport = isFullReport(report) ? report : null;
   const reportDownloadUrl = jobId ? getJobReportDownloadUrl(jobId) : null;
+  const reportDocxDownloadUrl = jobId ? getJobReportDocxDownloadUrl(jobId) : null;
   const reviewSummary = report?.review_summary ?? fullReport?.review_summary ?? null;
   const coverageGaps = report?.coverage_gaps ?? fullReport?.coverage_gaps ?? [];
   const qualityStatus = report?.report_quality_status ?? fullReport?.report_quality_status ?? null;
+  const outlineSections = report?.outline_sections ?? [];
+  const citationCount = fullReport?.citation_map.length ?? 0;
+  const activeTabClass = (tab: ReportTab) => (activeTab === tab ? "is-selected" : "");
+
+  function handleTemplateChange(file: File | null) {
+    setWordExportError(null);
+    if (!file) {
+      setWordTemplateFile(null);
+      return;
+    }
+
+    const lowerName = file.name.toLowerCase();
+    const isAllowed = ALLOWED_TEMPLATE_EXTENSIONS.some((extension) => lowerName.endsWith(extension));
+    if (!isAllowed) {
+      setWordExportError(copy.templateInvalid);
+      return;
+    }
+    if (file.size > MAX_TEMPLATE_BYTES) {
+      setWordExportError(copy.templateTooLarge);
+      return;
+    }
+
+    setWordTemplateFile(file);
+  }
+
+  async function handleWordDownload() {
+    if (!jobId) {
+      return;
+    }
+
+    if (!wordTemplateFile && reportDocxDownloadUrl) {
+      window.location.href = reportDocxDownloadUrl;
+      return;
+    }
+
+    if (!wordTemplateFile) {
+      return;
+    }
+
+    setIsWordExporting(true);
+    setWordExportError(null);
+    try {
+      const result = await downloadJobReportDocxWithTemplate(jobId, wordTemplateFile);
+      if (result.blob) {
+        downloadBlob(result.blob, result.filename ?? `research-worker-${jobId}.docx`);
+      }
+    } catch (nextError) {
+      setWordExportError(nextError instanceof Error ? nextError.message : copy.templateDownloadError);
+    } finally {
+      setIsWordExporting(false);
+    }
+  }
 
   return (
-    <section className="glass-panel p-6">
-      <div className="flex items-start justify-between gap-4">
+    <section className="report-panel" aria-labelledby="report-title">
+      <div className="report-actionbar">
         <div>
-          <p className="eyebrow">Report</p>
-          <h3 className="mt-2 text-2xl font-semibold text-text">{report?.title ?? "Waiting for report"}</h3>
-          <p className="mt-2 max-w-2xl text-sm leading-6 text-muted">
-            {report?.summary ??
-              (loading
-                ? "The report endpoint is still warming up. This panel will show the drafted markdown once available."
-                : "No report payload has been returned yet for this job.")}
-          </p>
+          <p className="panel-kicker">{copy.kicker}</p>
+          <h2 id="report-title">{report?.title ?? copy.waitingTitle}</h2>
         </div>
-        <div className="flex flex-col items-end gap-3">
-          <div className="rounded-full border border-line bg-white/5 px-4 py-2 text-sm font-semibold text-accent-soft">
-            {report?.status ?? (loading ? "loading" : "pending")}
-          </div>
-          {qualityStatus ? (
-            <div className="rounded-full border border-line bg-white/5 px-4 py-2 text-xs font-semibold uppercase tracking-[0.18em] text-muted">
-              {qualityStatus}
-            </div>
-          ) : null}
-          {reportDownloadUrl ? (
-            <a className="ui-button ui-button-secondary" href={reportDownloadUrl} download>
-              Download Markdown
-            </a>
-          ) : null}
+        <div className="report-actions">
+          <span className="status-badge">{report?.status ? getStatusLabel(report.status, language) : loading ? copy.generating : copy.waiting}</span>
+          {qualityStatus ? <span className="origin-badge">{qualityStatus}</span> : null}
         </div>
       </div>
 
-      {error ? <p className="mt-4 text-sm text-rose-200">{error}</p> : null}
+      <p className="report-summary">
+        {report?.summary ??
+          (loading ? copy.summaryLoading : copy.summaryEmpty)}
+      </p>
 
-      <div className="mt-6">
-        <PresentationExportPanel jobId={jobId} reportTitle={report?.title ?? fullReport?.title ?? null} />
-      </div>
-
-      <div className="mt-6 grid gap-4 lg:grid-cols-3">
-        <div className="rounded-2xl border border-line bg-white/[0.03] p-4">
-          <p className="text-sm font-semibold text-accent-soft">Outline sections</p>
-          <div className="mt-3 flex flex-wrap gap-2">
-            {(report?.outline_sections ?? []).map((section) => (
-              <span key={section} className="chip chip-inline">
-                {section}
-              </span>
-            ))}
-          </div>
+      {error ? (
+        <div className="form-alert" role="alert">
+          {error}
         </div>
-
-        <div className="rounded-2xl border border-line bg-white/[0.03] p-4">
-          <p className="text-sm font-semibold text-accent-soft">Source traceability</p>
-          <div className="mt-3 space-y-2 text-sm leading-6 text-muted">
-            <p>Sources linked: {fullReport?.source_count ?? 0}</p>
-            <p>Markdown payload: {fullReport ? "available" : "pending"}</p>
-          </div>
-        </div>
-
-        <div className="rounded-2xl border border-line bg-white/[0.03] p-4">
-          <p className="text-sm font-semibold text-accent-soft">Review summary</p>
-          <div className="mt-3 space-y-3 text-sm leading-6 text-muted">
-            <p>{reviewSummary ?? "No review summary has been returned yet."}</p>
-            <div className="flex flex-wrap gap-2">
-              {coverageGaps.length > 0 ? (
-                coverageGaps.map((gap) => (
-                  <span key={gap} className="chip chip-inline">
-                    {gap}
-                  </span>
-                ))
-              ) : (
-                <span className="chip chip-inline">No coverage gaps reported</span>
-              )}
-            </div>
-          </div>
-        </div>
-      </div>
+      ) : null}
 
       {fullReport ? (
-        <div className="mt-6 space-y-6 rounded-2xl border border-line bg-white/[0.03] p-5">
-          <div className="space-y-4">{renderMarkdown(fullReport.markdown_content)}</div>
-
-          <div className="border-t border-line pt-5">
-            <p className="text-sm font-semibold text-accent-soft">Citation map</p>
-            <div className="mt-4 space-y-4">
-              {fullReport.citation_map.length > 0 ? (
-                fullReport.citation_map.map((entry) => {
-                  const evidenceItems = getEvidenceItems(entry);
-
-                  return (
-                  <div key={entry.section} className="rounded-2xl border border-line bg-black/10 p-4">
-                    <div className="flex flex-col gap-2 lg:flex-row lg:items-start lg:justify-between">
-                      <div>
-                        <p className="text-sm font-semibold text-text">{entry.section}</p>
-                        <p className="mt-1 text-xs uppercase tracking-[0.18em] text-muted">
-                          {evidenceItems.length} evidence items mapped
-                        </p>
-                      </div>
-                      <div className="flex flex-wrap gap-2">
-                        {evidenceItems.map((item) => (
-                          <span key={`${entry.section}-${item.source_id}-${item.label}`} className="chip chip-inline">
-                            {item.label}
-                          </span>
-                        ))}
-                      </div>
-                    </div>
-
-                    <div className="mt-4 space-y-3">
-                      {evidenceItems.map((item, index) => {
-                        const content = (
-                          <>
-                            <div className="flex flex-wrap items-center gap-2">
-                              <p className="text-sm font-semibold text-text">{item.source_title}</p>
-                              <span className="chip chip-inline">{item.label}</span>
-                            </div>
-                            <p className="mt-1 text-xs uppercase tracking-[0.18em] text-muted">
-                              {item.source_domain ?? item.source_url}
-                            </p>
-                            {item.search_query ? (
-                              <p className="mt-3 text-xs uppercase tracking-[0.18em] text-accent-soft">
-                                Search query: {item.search_query}
-                              </p>
-                            ) : null}
-                            {item.snippet ? (
-                              <p className="mt-3 text-sm leading-6 text-muted">{item.snippet}</p>
-                            ) : (
-                              <p className="mt-3 text-sm leading-6 text-muted">
-                                No extracted snippet was provided for this evidence item.
-                              </p>
-                            )}
-                          </>
-                        );
-
-                        const cardClassName =
-                          "block rounded-2xl border border-line px-4 py-3 transition hover:border-accent/40 hover:bg-white/[0.04]";
-
-                        if (item.source_url) {
-                          return (
-                            <a
-                              key={`${entry.section}-${item.source_id}-${index}`}
-                              className={cardClassName}
-                              href={item.source_url}
-                              target="_blank"
-                              rel="noreferrer"
-                            >
-                              {content}
-                            </a>
-                          );
-                        }
-
-                        return (
-                          <div key={`${entry.section}-${item.source_id}-${index}`} className={cardClassName}>
-                            {content}
-                          </div>
-                        );
-                      })}
-                    </div>
-                  </div>
-                  );
-                })
-              ) : (
-                <p className="text-sm leading-6 text-muted">
-                  The backend has not returned citation mappings yet.
-                </p>
-              )}
-            </div>
+        <>
+          <div className="report-tabs" role="tablist" aria-label={copy.kicker}>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === "preview"}
+              className={activeTabClass("preview")}
+              onClick={() => setActiveTab("preview")}
+            >
+              {copy.tabsPreview}
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === "citations"}
+              className={activeTabClass("citations")}
+              onClick={() => setActiveTab("citations")}
+            >
+              {copy.tabsCitations}
+              <span>{citationCount}</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === "export"}
+              className={activeTabClass("export")}
+              onClick={() => setActiveTab("export")}
+            >
+              {copy.tabsExport}
+            </button>
           </div>
-        </div>
+
+          {activeTab === "preview" ? (
+            <div className="report-reader" role="tabpanel">
+              <article className="markdown-body">{renderMarkdown(fullReport.markdown_content)}</article>
+
+              <div className="report-facts">
+                <section>
+                  <p className="panel-kicker">{copy.outline}</p>
+                  <div className="query-cloud">
+                    {outlineSections.length > 0 ? outlineSections.map((section) => <span key={section}>{section}</span>) : <span>{copy.waitingOutline}</span>}
+                  </div>
+                </section>
+                <section>
+                  <p className="panel-kicker">{copy.traceability}</p>
+                  <dl className="compact-facts">
+                    <div>
+                      <dt>{copy.sources}</dt>
+                      <dd>{fullReport.source_count}</dd>
+                    </div>
+                    <div>
+                      <dt>{copy.body}</dt>
+                      <dd>{copy.readable}</dd>
+                    </div>
+                  </dl>
+                </section>
+                <section>
+                  <p className="panel-kicker">{copy.review}</p>
+                  <p>{reviewSummary ?? copy.reviewEmpty}</p>
+                  <div className="focus-rail compact">
+                    {coverageGaps.length > 0 ? (
+                      coverageGaps.map((gap) => (
+                        <span key={gap} className="focus-chip">
+                          {gap}
+                        </span>
+                      ))
+                    ) : (
+                      <span className="focus-chip">{copy.noCoverageGaps}</span>
+                    )}
+                  </div>
+                </section>
+              </div>
+            </div>
+          ) : null}
+
+          {activeTab === "citations" ? (
+            <section className="citation-bay" aria-labelledby="citation-title" role="tabpanel">
+              <div className="section-heading compact-heading">
+                <div>
+                  <p className="panel-kicker">{copy.citationMap}</p>
+                  <h2 id="citation-title">{copy.citationTitle}</h2>
+                </div>
+                <span className="status-badge">{fullReport.citation_map.length} {copy.sections}</span>
+              </div>
+
+              {fullReport.citation_map.length > 0 ? (
+                <div className="citation-list">
+                  {fullReport.citation_map.map((entry) => {
+                    const evidenceItems = getEvidenceItems(entry);
+
+                    return (
+                      <article key={entry.section} className="citation-card">
+                        <div className="citation-card-head">
+                          <div>
+                            <h3>{entry.section}</h3>
+                            <p>{copy.evidenceMapped(evidenceItems.length)}</p>
+                          </div>
+                          <div className="query-cloud compact-cloud">
+                            {evidenceItems.map((item) => (
+                              <span key={`${entry.section}-${item.source_id}-${item.label}`}>{item.label}</span>
+                            ))}
+                          </div>
+                        </div>
+
+                        <div className="evidence-list">
+                          {evidenceItems.map((item, index) => {
+                            const content = (
+                              <>
+                                <div className="evidence-title-row">
+                                  <h4>{item.source_title}</h4>
+                                  <span>{item.label}</span>
+                                </div>
+                                <p>{item.source_domain ?? item.source_url}</p>
+                                {item.search_query ? <small>{copy.searchQuery}{item.search_query}</small> : null}
+                                <blockquote>{item.snippet ?? copy.snippetEmpty}</blockquote>
+                              </>
+                            );
+
+                            if (item.source_url) {
+                              return (
+                                <a
+                                  key={`${entry.section}-${item.source_id}-${index}`}
+                                  className="evidence-card"
+                                  href={item.source_url}
+                                  target="_blank"
+                                  rel="noreferrer"
+                                >
+                                  {content}
+                                </a>
+                              );
+                            }
+
+                            return (
+                              <div key={`${entry.section}-${item.source_id}-${index}`} className="evidence-card">
+                                {content}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </article>
+                    );
+                  })}
+                </div>
+              ) : (
+                <div className="empty-state">{copy.citationEmpty}</div>
+              )}
+            </section>
+          ) : null}
+
+          {activeTab === "export" ? (
+            <div className="report-export-stack" role="tabpanel">
+              <section className="document-export-panel">
+                <div>
+                  <p className="panel-kicker">{copy.exportKicker}</p>
+                  <h3>{copy.exportTitle}</h3>
+                  <p>{copy.exportHint}</p>
+                </div>
+                <div className="document-format-grid">
+                  {reportDownloadUrl ? (
+                    <a className="export-format-card" href={reportDownloadUrl} download>
+                      <span>{copy.markdown}</span>
+                      <strong>.md</strong>
+                      <small>{copy.markdownHint}</small>
+                    </a>
+                  ) : null}
+                  {reportDocxDownloadUrl ? (
+                    <button className="export-format-card" type="button" onClick={handleWordDownload} disabled={isWordExporting}>
+                      <span>{copy.word}</span>
+                      <strong>.docx</strong>
+                      <small>{isWordExporting ? copy.templateDownloading : copy.wordHint}</small>
+                    </button>
+                  ) : null}
+                </div>
+                <div className="template-upload-block export-template-block">
+                  <div>
+                    <span>{copy.template}</span>
+                    <p>{copy.templateHint}</p>
+                  </div>
+                  <div className="template-upload-actions">
+                    <label className="secondary-command template-file-trigger">
+                      {copy.templateChoose}
+                      <input
+                        type="file"
+                        accept=".docx,.md,.txt,application/vnd.openxmlformats-officedocument.wordprocessingml.document,text/markdown,text/plain"
+                        onChange={(event) => handleTemplateChange(event.target.files?.[0] ?? null)}
+                      />
+                    </label>
+                    {wordTemplateFile ? (
+                      <button className="secondary-command danger-command" type="button" onClick={() => handleTemplateChange(null)}>
+                        {copy.templateRemove}
+                      </button>
+                    ) : null}
+                  </div>
+                  <strong>{wordTemplateFile ? wordTemplateFile.name : copy.templateEmpty}</strong>
+                </div>
+                {wordExportError ? <div className="form-alert">{wordExportError}</div> : null}
+              </section>
+
+              <PresentationExportPanel language={language} jobId={jobId} reportTitle={report?.title ?? fullReport.title} />
+            </div>
+          ) : null}
+        </>
       ) : (
-        <div className="mt-6 rounded-2xl border border-line bg-white/[0.03] p-5 text-sm leading-6 text-muted">
-          The report will appear here after the backend finishes drafting and returns the markdown payload.
-        </div>
+        <div className="empty-state">{copy.empty}</div>
       )}
     </section>
   );

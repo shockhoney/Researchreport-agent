@@ -65,8 +65,9 @@ def test_status_contract_exposes_agent_roles_review_context_and_trace(client):
     assert body["current_stage_label"]
     assert body["current_stage_description"]
     assert body["progress_percent"] == 100
+    assert body["output_language"] == "zh"
     assert body["active_role"] == "reviewer"
-    assert body["active_role_label"] == "Reviewer Agent"
+    assert body["active_role_label"] == "审核 Agent"
     assert body["plan_version"] == 1
     assert body["review_iteration"] == 1
     assert body["decision_summary"]
@@ -179,12 +180,102 @@ def test_job_status_endpoint_surfaces_provider_context_when_drafting_fails(
     assert body["current_stage"] == "draft_sections"
     assert body["active_role"] == "writer"
     assert 'provider "bailian"' in body["error_message"]
-    assert 'model "qwen-plus"' in body["error_message"]
+    assert '模型 "qwen-plus"' in body["error_message"]
     assert "invalid_api_key" in body["error_message"]
-    assert "Check RAG_APP_LLM_API_KEY." in body["error_message"]
+    assert "请检查 RAG_APP_LLM_API_KEY。" in body["error_message"]
     assert body["report"] is not None
     assert body["report"]["status"] == "outline_ready"
     assert any(step["key"] == "draft_sections" and step["state"] == "failed" for step in body["steps"])
+
+
+def test_failed_job_can_resume_from_failed_stage_without_restarting_plan(
+    client,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    import app.services.workflow_service as workflow_service_module
+    from app.providers.base import LLMProviderConfig, LLMProviderRequestError
+    from app.providers.openai_compatible import OpenAICompatibleChatProvider
+
+    monkeypatch.setattr(
+        workflow_service_module,
+        "build_provider_config",
+        lambda settings: LLMProviderConfig(
+            provider="bailian",
+            base_url="https://dashscope.aliyuncs.com/compatible-mode/v1",
+            api_key="test-key",
+            model_name="qwen-plus",
+        ),
+    )
+
+    calls = {"count": 0}
+
+    def flaky_generate_markdown(self, *, system_prompt: str, user_prompt: str):  # noqa: ANN001
+        calls["count"] += 1
+        if calls["count"] == 1:
+            raise LLMProviderRequestError("LLM provider request timed out after 90s: read timed out")
+        return (
+            "# Resume recovery report\n\n"
+            "## Executive summary\n\n"
+            "The resumed writer step completed from saved evidence.\n\n"
+            "## Sources\n\n"
+            "- [S1] Reused source"
+        )
+
+    monkeypatch.setattr(OpenAICompatibleChatProvider, "generate_markdown", flaky_generate_markdown)
+
+    create_response = client.post(
+        "/api/jobs",
+        json={
+            "topic": "Resume failed drafting",
+            "goal": "Verify a failed drafting run can continue from the failed stage",
+            "focus_points": ["resume", "drafting"],
+            "output_language": "en",
+        },
+    )
+    assert create_response.status_code == 201
+    job_id = create_response.json()["job_id"]
+
+    failed_body = wait_for_terminal_status(client, job_id)
+
+    assert failed_body["status"] == "failed"
+    assert failed_body["current_stage"] == "draft_sections"
+    assert failed_body["plan_version"] == 1
+
+    resume_response = client.post(f"/api/jobs/{job_id}/resume")
+
+    assert resume_response.status_code == 202
+    assert resume_response.json()["status"] in {"running", "succeeded", "completed_with_warnings"}
+
+    resumed_body = wait_for_terminal_status(client, job_id, timeout_seconds=8.0)
+
+    assert resumed_body["status"] in {"succeeded", "completed_with_warnings"}
+    assert resumed_body["current_stage"] == "finalize_report"
+    assert resumed_body["plan_version"] == 1
+    assert calls["count"] == 2
+
+    report_response = client.get(f"/api/jobs/{job_id}/report")
+    assert report_response.status_code == 200
+    assert "resumed writer step completed" in report_response.json()["markdown_content"].lower()
+
+
+def test_completed_job_resume_returns_conflict(client):
+    create_response = client.post(
+        "/api/jobs",
+        json={
+            "topic": "Resume completed guard",
+            "goal": "Verify completed jobs are not launched again",
+            "focus_points": ["resume guard", "completion"],
+            "output_language": "en",
+        },
+    )
+    assert create_response.status_code == 201
+    job_id = create_response.json()["job_id"]
+    terminal_body = wait_for_terminal_status(client, job_id)
+    assert terminal_body["status"] in {"succeeded", "completed_with_warnings"}
+
+    response = client.post(f"/api/jobs/{job_id}/resume")
+
+    assert response.status_code == 409
 
 
 def test_job_events_endpoint_streams_status_payload(client):

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import time
 from typing import Any
 
 import httpx
@@ -26,16 +27,30 @@ class OpenAICompatibleChatProvider(LLMProvider):
             "Content-Type": "application/json",
             "User-Agent": "research-worker/0.1",
         }
+        timeout = httpx.Timeout(timeout=self.config.request_timeout_seconds, connect=20.0)
+        attempts = self.config.request_max_retries + 1
 
-        try:
-            with httpx.Client(timeout=90.0, headers=headers) as client:
-                response = client.post(endpoint, json=payload)
-                response.raise_for_status()
-        except httpx.HTTPStatusError as exc:
-            detail = self._extract_error_detail(exc.response)
-            raise LLMProviderRequestError(detail) from exc
-        except httpx.HTTPError as exc:
-            raise LLMProviderRequestError(f"LLM provider request failed: {exc}") from exc
+        for attempt in range(attempts):
+            try:
+                with httpx.Client(timeout=timeout, headers=headers) as client:
+                    response = client.post(endpoint, json=payload)
+                    response.raise_for_status()
+                break
+            except httpx.HTTPStatusError as exc:
+                detail = self._extract_error_detail(exc.response)
+                raise LLMProviderRequestError(detail) from exc
+            except httpx.TimeoutException as exc:
+                if attempt < attempts - 1:
+                    self._sleep_before_retry(attempt)
+                    continue
+                raise LLMProviderRequestError(
+                    f"LLM provider request timed out after {self.config.request_timeout_seconds:g}s: {exc}"
+                ) from exc
+            except httpx.TransportError as exc:
+                if attempt < attempts - 1:
+                    self._sleep_before_retry(attempt)
+                    continue
+                raise LLMProviderRequestError(f"LLM provider request failed: {exc}") from exc
 
         try:
             body = response.json()
@@ -47,6 +62,11 @@ class OpenAICompatibleChatProvider(LLMProvider):
             raise LLMProviderRequestError("LLM provider returned an empty completion.")
 
         return content
+
+    def _sleep_before_retry(self, attempt: int) -> None:
+        delay = self.config.request_retry_backoff_seconds * (attempt + 1)
+        if delay > 0:
+            time.sleep(delay)
 
     @staticmethod
     def _extract_content(body: dict[str, Any]) -> str:

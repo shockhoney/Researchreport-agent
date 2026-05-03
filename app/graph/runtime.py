@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from app.graph.builder import build_research_agent_graph
 from app.graph.roles import PlannerAgent, ResearcherAgent, ReviewerAgent, WriterAgent
-from app.graph.state import ResearchGraphState
+from app.graph.state import RESEARCH_WORKFLOW_STAGES, ResearchGraphState
 
 
 class AgentWorkflowRuntime:
@@ -16,6 +16,56 @@ class AgentWorkflowRuntime:
 
     def run(self, state: ResearchGraphState) -> ResearchGraphState:
         return self.graph.invoke(state)
+
+    def resume(self, state: ResearchGraphState) -> ResearchGraphState:
+        current_stage = str(state.get("current_stage") or "").strip()
+        stage_order = [stage.key for stage in RESEARCH_WORKFLOW_STAGES]
+        if current_stage not in stage_order:
+            current_stage = stage_order[0]
+
+        current_state = state
+        stage_index = stage_order.index(current_stage)
+        while stage_index < len(stage_order):
+            stage_key = stage_order[stage_index]
+            current_state = self._run_stage(stage_key, current_state)
+
+            if stage_key == "review_and_audit":
+                if self.route_after_review(current_state) == "replan":
+                    current_state = self.replan_if_needed(current_state)
+                    stage_index = stage_order.index("run_research")
+                    continue
+                stage_index = stage_order.index("finalize_report")
+                continue
+
+            if stage_key == "replan_if_needed":
+                stage_index = stage_order.index("run_research")
+                continue
+
+            if stage_key == "finalize_report":
+                return current_state
+
+            stage_index += 1
+
+        return current_state
+
+    def _run_stage(self, stage_key: str, state: ResearchGraphState) -> ResearchGraphState:
+        if stage_key == "intake_normalize":
+            return self.intake_normalize(state)
+        if stage_key == "plan_research":
+            return self.plan_research(state)
+        if stage_key == "run_research":
+            return self.run_research(state)
+        if stage_key == "build_evidence_set":
+            return self.build_evidence_set(state)
+        if stage_key == "draft_sections":
+            return self.draft_sections(state)
+        if stage_key == "review_and_audit":
+            return self.review_and_audit(state)
+        if stage_key == "replan_if_needed":
+            return self.replan_if_needed(state)
+        if stage_key == "finalize_report":
+            return self.finalize_report(state)
+        return state
 
     def intake_normalize(self, state: ResearchGraphState) -> ResearchGraphState:
         return self.planner.intake_normalize(state)

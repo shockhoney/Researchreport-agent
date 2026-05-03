@@ -33,6 +33,7 @@ def test_create_job_api_returns_initial_running_state(client):
     assert body["status"] == "running"
     assert body["current_stage"] == "intake_normalize"
     assert body["progress_percent"] == 8
+    assert body["output_language"] == "zh"
     assert body["api_url"].endswith(f"/api/jobs/{body['job_id']}")
     assert body["status_url"].endswith(f"/api/jobs/{body['job_id']}/status")
     assert body["frontend_path"] == f"/jobs/{body['job_id']}"
@@ -64,7 +65,8 @@ def test_get_job_api_returns_agent_oriented_summary(client):
     assert body["failed_source_count"] == 0
     assert len(body["sources"]) >= 1
     assert body["active_role"] == "reviewer"
-    assert body["active_role_label"] == "Reviewer Agent"
+    assert body["output_language"] == "zh"
+    assert body["active_role_label"] == "审核 Agent"
     assert body["plan_version"] == 1
     assert body["review_iteration"] == 1
     assert body["decision_summary"]
@@ -119,7 +121,10 @@ def test_job_status_endpoint_returns_completed_finalize_report_state(client):
     assert step_state["replan_if_needed"] == "pending"
     assert step_state["finalize_report"] == "completed"
     assert body["active_role"] == "reviewer"
-    assert body["active_role_label"] == "Reviewer Agent"
+    assert body["output_language"] == "zh"
+    assert body["current_stage_label"] == "定稿报告"
+    assert body["steps"][0]["label"] == "规范化调研输入"
+    assert body["active_role_label"] == "审核 Agent"
     assert body["plan_version"] == 1
     assert body["review_iteration"] == 1
     assert body["last_review_outcome"] == "approved"
@@ -133,3 +138,26 @@ def test_job_status_endpoint_returns_completed_finalize_report_state(client):
     assert body["report"] is not None
     assert body["report"]["status"] == "ready"
     assert body["report"]["report_quality_status"] == "approved"
+
+
+def test_create_job_can_select_english_output_language(client):
+    response = client.post(
+        "/api/jobs",
+        json={
+            "topic": "AI workflow automation",
+            "goal": "Prepare an English market snapshot for leadership",
+            "focus_points": ["adoption", "vendors"],
+            "output_language": "en",
+        },
+    )
+
+    assert response.status_code == 201
+    job_id = response.json()["job_id"]
+    assert response.json()["output_language"] == "en"
+
+    body = wait_for_terminal_status(client, job_id)
+
+    assert body["output_language"] == "en"
+    assert body["current_stage_label"] == "Finalize the report"
+    assert body["steps"][0]["label"] == "Normalize the research intake"
+    assert body["active_role_label"] == "Reviewer Agent"
